@@ -178,7 +178,9 @@ private func smoothTransition(
     let fadeLength = transitionBand * fs / 1000
     
     // Create fade curve using MLX
-    let fade = MLX.linspace(0, 1, count: fadeLength)
+    // Note: literals must be Float — untyped `0, 1` infer Int and yield an
+    // int64 ramp that truncates to all zeros except the final element.
+    let fade = MLX.linspace(Float(0), Float(1), count: fadeLength)
     
     // Get minimum length
     let minLength = min(signal1.shape[0], signal2.shape[0])

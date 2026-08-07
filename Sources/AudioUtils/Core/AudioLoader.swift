@@ -313,15 +313,28 @@ public class AudioLoader {
             throw AudioLoaderError.bufferCreationFailed
         }
         
-        try audioFile.read(into: buffer)
-        
-        guard let floatChannelData = buffer.floatChannelData else {
-            throw AudioLoaderError.channelDataAccessFailed
+        // `read(into:)` is not guaranteed to fill the buffer in a single call — it stops
+        // on internal block boundaries, so one read can return fewer frames than the file
+        // holds. Keep reading until the file is exhausted.
+        var samples = [Float]()
+        samples.reserveCapacity(frameCount)
+
+        while samples.count < frameCount {
+            buffer.frameLength = 0
+            try audioFile.read(into: buffer)
+
+            let framesRead = Int(buffer.frameLength)
+            guard framesRead > 0 else { break }
+
+            guard let floatChannelData = buffer.floatChannelData else {
+                throw AudioLoaderError.channelDataAccessFailed
+            }
+
+            // Use first channel for mono processing
+            samples.append(contentsOf: UnsafeBufferPointer(start: floatChannelData[0], count: framesRead))
         }
-        
-        // Use first channel for mono processing
-        let audioData = floatChannelData[0]
-        return Array(UnsafeBufferPointer(start: audioData, count: Int(buffer.frameLength)))
+
+        return samples
     }
     
     private func resampleIfNeeded(samples: [Float], fromRate: Double, toRate: Double) throws -> [Float] {
@@ -380,7 +393,8 @@ public class AudioLoader {
             }
             memcpy(inputChannelData[0], samples, samples.count * MemoryLayout<Float>.size)
             
-            let outputFrameCount = AVAudioFrameCount(Double(samples.count) * toRate / fromRate)
+            // Round up — a truncating conversion leaves the buffer one frame short
+            let outputFrameCount = AVAudioFrameCount(ceil(Double(samples.count) * toRate / fromRate))
             guard let outputBuffer = AVAudioPCMBuffer(
                 pcmFormat: outputFormat,
                 frameCapacity: outputFrameCount
@@ -499,7 +513,8 @@ public class AudioLoader {
         }
         memcpy(inputChannelData[0], samples, samples.count * MemoryLayout<Float>.size)
         
-        let outputFrameCount = AVAudioFrameCount(Double(samples.count) * toRate / fromRate)
+        // Round up — a truncating conversion leaves the buffer one frame short
+        let outputFrameCount = AVAudioFrameCount(ceil(Double(samples.count) * toRate / fromRate))
         guard let outputBuffer = AVAudioPCMBuffer(
             pcmFormat: outputFormat,
             frameCapacity: outputFrameCount
