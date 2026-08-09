@@ -17,6 +17,54 @@ public enum ResamplingError: Error {
     case conversionFailed
 }
 
+// MARK: - Source Positions
+
+/// The source position of each output frame, split into an exact integer index and a
+/// fraction in [0, 1).
+///
+/// The obvious formulation - `MLXArray(0..<outputLength).asType(.float32) / ratio` - is
+/// wrong for long inputs, in two compounding ways. `Float` represents every integer up
+/// to 2^24 and then every second one, so past 2^24 output frames (5m49s at 48 kHz) the
+/// index stops advancing one frame at a time: consecutive outputs land on the same
+/// source frame, and rounding pushes others a frame too far, so the result duplicates
+/// some input frames and skips others. The `Float` ratio drifts sooner still - its ~6e-8
+/// relative error puts the position half a frame out at around three minutes.
+///
+/// So the position is computed as the exact rational `i * fromRate / toRate` in `Int64`
+/// rather than by dividing floats: `floorDivide` gives the index and the remainder gives
+/// the fraction, and neither ever loses a bit. Only the fraction, which is in [0, 1),
+/// becomes `Float`.
+///
+/// Rates are scaled by 1024 before becoming integers, so rates that are not whole numbers
+/// still resolve to 1/1024 Hz. The products stay far inside `Int64`: at 192 kHz the
+/// numerator is under 2^28, leaving room for more output frames than an `Int32` index
+/// could address anyway.
+///
+/// - Parameters:
+///   - outputLength: Number of output frames.
+///   - fromRate: Original sample rate.
+///   - toRate: Target sample rate.
+/// - Returns: `indices` as `int32`, `fractions` as `float32`.
+func sourcePositions(
+    outputLength: Int,
+    fromRate: Float,
+    toRate: Float
+) -> (indices: MLXArray, fractions: MLXArray) {
+    let scale = 1024.0
+    let numerator = Int64((Double(fromRate) * scale).rounded())
+    let denominator = Int64((Double(toRate) * scale).rounded())
+
+    let outputIndices = MLXArray(0..<outputLength).asType(.int64)
+    let scaledPositions = outputIndices * numerator
+    let inputIndices = MLX.floorDivide(scaledPositions, denominator)
+    let remainders = scaledPositions - inputIndices * denominator
+
+    return (
+        indices: inputIndices.asType(.int32),
+        fractions: remainders.asType(.float32) / Float(denominator)
+    )
+}
+
 // MARK: - Cubic Resampling
 
 /// Vectorized cubic interpolation resampling using MLX operations
@@ -32,16 +80,18 @@ public func resampleCubic(
     fromRate: Float,
     toRate: Float
 ) -> MLXArray {
+    // The output length keeps its single-precision rule deliberately: it is what callers
+    // and their tests are pinned to. Only the positions within it move to exact
+    // arithmetic.
     let ratio = toRate / fromRate
     let inputLength = samples.shape[0]
     let outputLength = Int(Float(inputLength) * ratio)
-    
+
     // Pre-compute all interpolation indices
-    let outputIndices = MLXArray(0..<outputLength).asType(.float32)
-    let inputPositions = outputIndices / ratio
-    let inputIndices = MLX.floor(inputPositions).asType(.int32)
-    let fractions = inputPositions - MLX.floor(inputPositions)
-    
+    let (inputIndices, fractions) = sourcePositions(
+        outputLength: outputLength, fromRate: fromRate, toRate: toRate
+    )
+
     // Prepare sample arrays with padding for cubic interpolation
     let paddedSamples = MLX.padded(samples, widths: [IntOrPair((2, 2))])
     
@@ -171,16 +221,16 @@ public func resampleLinear(
     fromRate: Float,
     toRate: Float
 ) -> MLXArray {
+    // Length rule unchanged, positions exact - see `resampleCubic`.
     let ratio = toRate / fromRate
     let inputLength = samples.shape[0]
     let outputLength = Int(Float(inputLength) * ratio)
-    
+
     // Pre-compute indices and fractions
-    let outputIndices = MLXArray(0..<outputLength).asType(.float32)
-    let inputPositions = outputIndices / ratio
-    let inputIndices = MLX.floor(inputPositions).asType(.int32)
-    let fractions = inputPositions - MLX.floor(inputPositions)
-    
+    let (inputIndices, fractions) = sourcePositions(
+        outputLength: outputLength, fromRate: fromRate, toRate: toRate
+    )
+
     // Clip indices to valid range
     let idx0 = MLX.clip(inputIndices, min: 0, max: inputLength - 2)
     let idx1 = MLX.clip(inputIndices + 1, min: 0, max: inputLength - 1)
