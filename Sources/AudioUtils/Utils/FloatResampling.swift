@@ -26,7 +26,13 @@ public func resampleLinear(
     toRate: Float,
     outputLength: Int
 ) -> [Float] {
-    let ratio = toRate / fromRate
+    // Double, not Float. `Float(i)` stops representing every integer past 2^24,
+    // which is 5m49s of output at 48 kHz: beyond it consecutive output frames map to
+    // the same source position, so the result duplicates some input frames and skips
+    // others. The Float ratio drifts sooner than that - its ~6e-8 relative error puts
+    // the source position half a frame out by ~3 minutes. Only the interpolation
+    // fraction, which is in [0, 1), goes back to Float.
+    let ratio = Double(toRate) / Double(fromRate)
     let inputLength = samples.count
 
     guard outputLength > 0 else { return [] }
@@ -37,7 +43,7 @@ public func resampleLinear(
     var result = [Float](repeating: 0, count: outputLength)
 
     for i in 0..<outputLength {
-        let inputPosition = Float(i) / ratio
+        let inputPosition = Double(i) / ratio
         let index = min(max(Int(inputPosition), 0), inputLength - 1)
         let idx0 = index
         let idx1 = min(index + 1, inputLength - 1)
@@ -45,7 +51,7 @@ public func resampleLinear(
         // right-hand neighbour to interpolate toward. Hold that endpoint instead of
         // clamping the index back by one while retaining the old fraction, which made
         // an upsampled signal jump backwards at its tail.
-        let fraction = idx0 == idx1 ? 0 : inputPosition - Float(index)
+        let fraction: Float = idx0 == idx1 ? 0 : Float(inputPosition - Double(index))
 
         result[i] = samples[idx0] * (1 - fraction) + samples[idx1] * fraction
     }
@@ -66,7 +72,8 @@ public func resampleCubic(
     toRate: Float,
     outputLength: Int
 ) -> [Float] {
-    let ratio = toRate / fromRate
+    // Double for the same reason as `resampleLinear`.
+    let ratio = Double(toRate) / Double(fromRate)
     let inputLength = samples.count
 
     guard outputLength > 0 else { return [] }
@@ -85,9 +92,9 @@ public func resampleCubic(
     let c3: Float = 2.0
 
     for i in 0..<outputLength {
-        let inputPosition = Float(i) / ratio
+        let inputPosition = Double(i) / ratio
         let index = Int(inputPosition)
-        let f = inputPosition - Float(index)
+        let f = Float(inputPosition - Double(index))
 
         let idx0 = max(0, min(index - 1, inputLength - 1))
         let idx1 = max(0, min(index, inputLength - 1))
