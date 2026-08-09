@@ -28,6 +28,11 @@ let package = Package(
                 .product(name: "MLXFast", package: "mlx-swift")
             ],
             path: "Sources/AudioUtils"
+        ),
+        .testTarget(
+            name: "AudioUtilsTests",
+            dependencies: ["AudioUtils"],
+            path: "Tests/AudioUtilsTests"
         )
     ]
 )

@@ -194,7 +194,21 @@ public func resampleLinear(
 
 // MARK: - Polyphase Resampling
 
-/// Polyphase resampling for rational rate changes
+/// Polyphase resampling for rational rate changes.
+///
+/// - Important: Reimplemented in 1.2.0 on the band-limited sinc engine in
+///   `PolyphaseResampling.swift`, and the output is not what it was. The previous
+///   implementation materialised the zero-stuffed signal - `samples.count * L`
+///   elements, which is 70 M for a 10 s prompt at 22.05 kHz -> 16 kHz, where
+///   `L = 320` - and filtered it with a Hamming window at 90% of Nyquist, a design
+///   that was authored here rather than quoted from anywhere. It had no callers in
+///   any repository, so nothing was reproducing its numbers.
+///
+///   `filterSize` is accepted for source compatibility and ignored: the replacement
+///   is specified by a ``ResamplerDesign``, whose length follows from Kaiser's
+///   formulas rather than from a tap count. Pass a design to
+///   ``resamplePolyphase(_:fromRate:toRate:design:)`` instead.
+@available(*, deprecated, message: "Use resamplePolyphase(_:fromRate:toRate:design:). filterSize is ignored.")
 public func resamplePolyphase(
     _ samples: MLXArray,
     upsample: Int,
@@ -204,79 +218,17 @@ public func resamplePolyphase(
     guard upsample > 0 && downsample > 0 else {
         throw ResamplingError.invalidParameters("Upsample and downsample factors must be positive")
     }
-    
-    // Simplify ratio
-    let gcd = greatestCommonDivisor(upsample, downsample)
-    let L = upsample / gcd     // Upsampling factor
-    let M = downsample / gcd   // Downsampling factor
-    
-    if L == 1 && M == 1 {
+
+    let divisor = greatestCommonDivisor(upsample, downsample)
+    let up = upsample / divisor
+    let down = downsample / divisor
+    if up == 1 && down == 1 {
         return samples
     }
-    
-    // Design lowpass filter
-    let cutoff = min(1.0 / Float(L), 1.0 / Float(M))
-    let filterCoeffs = designLowpassFilter(
-        cutoff: cutoff * 0.9,  // 90% of Nyquist for transition band
-        numTaps: filterSize * L
-    )
-    
-    // Upsample by inserting zeros
-    var upsampled: MLXArray
-    if L > 1 {
-        let upsampledLength = samples.shape[0] * L
-        upsampled = MLXArray.zeros([upsampledLength])
-        
-        // Insert original samples at every L-th position
-        let indices = MLXArray(0..<samples.shape[0]) * L
-        upsampled = upsampled.at[indices].add(samples * Float(L))
-    } else {
-        upsampled = samples
-    }
-    
-    // Apply lowpass filter
-    let filtered = MLX.convolve(upsampled, filterCoeffs, mode: .same)
-    
-    // Downsample by taking every M-th sample
-    if M > 1 {
-        let indices = MLXArray(0..<(filtered.shape[0] / M)) * M
-        return MLX.takeAlong(filtered, indices, axis: 0)
-    } else {
-        return filtered
-    }
-}
 
-// MARK: - Helper Functions
-
-/// Design a lowpass filter using windowed sinc
-private func designLowpassFilter(cutoff: Float, numTaps: Int) -> MLXArray {
-    let n = MLXArray(0..<numTaps).asType(.float32)
-    let center = Float(numTaps - 1) / 2.0
-    
-    // Sinc function
-    let x = (n - center) * 2.0 * Float.pi * cutoff
-    let sinc = MLX.where(
-        MLX.abs(x) .< 1e-6,
-        MLXArray(2.0 * cutoff),
-        MLX.sin(x) / x * 2.0 * cutoff
-    )
-    
-    // Apply Hamming window
-    let window = 0.54 - 0.46 * MLX.cos(2.0 * Float.pi * n / Float(numTaps - 1))
-    
-    return sinc * window
-}
-
-/// Greatest common divisor
-private func greatestCommonDivisor(_ a: Int, _ b: Int) -> Int {
-    var a = a
-    var b = b
-    while b != 0 {
-        let temp = b
-        b = a % b
-        a = temp
-    }
-    return a
+    let input = samples.asArray(Float.self)
+    if input.isEmpty { return samples }
+    return MLXArray(resamplePolyphase(input, up: up, down: down, design: .kaiserBest))
 }
 
 // MARK: - Quality Modes
