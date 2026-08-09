@@ -62,3 +62,8 @@ fastlane/screenshots/**/*.png
 fastlane/test_output
 
 *.DS_Store
+
+## SwiftPM
+# Not committed: this is a library, and only a root package's resolved file is
+# honoured. Committing it pins nothing for consumers and goes stale in place.
+Package.resolved
