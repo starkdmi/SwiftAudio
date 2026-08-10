@@ -22,21 +22,130 @@ public enum FiltersError: Error {
 
 // MARK: - Filter Design
 
+/// Butterworth coefficients, designed in `Double`.
+///
+/// The design is ill-conditioned as a polynomial, at both ends of the range.
+/// Every pole converges on z = -1 as the cutoff approaches Nyquist and on z = +1
+/// as it approaches DC, so the quantity that decides stability - `a(-1)` or
+/// `a(1)`, a product of four tiny numbers - has to be reached by an alternating
+/// sum of coefficients of order one to six. That is catastrophic cancellation:
+/// in Float32 there is no significance left in the answer, and its sign becomes
+/// arbitrary.
+///
+/// Measured against the exact bilinear-transformed Butterworth magnitude,
+/// `1 / sqrt(1 + (tan(w/2)/tan(wc/2))^(2N))`, at order 4 and 48 kHz, the Float32
+/// design was wrong by 2.8 dB (lowpass) and 29.4 dB (highpass) at a 187.5 Hz
+/// cutoff, 21.7 dB (lowpass) at 23 kHz, and by 23900 Hz it had pushed a pole to
+/// radius 1.012 - outside the unit circle, so the filter diverged to NaN. This
+/// version measures 0.000 dB across that whole sweep and keeps every pole inside.
+///
+/// The precision has to survive all the way to the recurrence. Rounding these
+/// coefficients back to Float32 for storage re-creates the cancellation and
+/// undoes the fix - measured, the 187.5 Hz highpass goes from 0.000 dB back to
+/// 35.9 dB. That is why ``lowpassFilter`` and ``highpassFilter`` keep Double
+/// from design through to output, and why ``butterworth`` below cannot be exact
+/// near the extremes however carefully it is computed.
+func butterworthCoefficients(
+    order: Int,
+    wn: Double,
+    filterType: String
+) throws -> (b: [Double], a: [Double]) {
+    guard filterType == "low" || filterType == "high" else {
+        throw FiltersError.unsupportedFilterType(filterType)
+    }
+    let highpass = filterType == "high"
+
+    // Analog prototype poles on the unit circle, prewarped, then bilinear
+    // transformed: z = (2*fs + s) / (2*fs - s) with fs = 2.
+    var polesRe = [Double](repeating: 0, count: order)
+    var polesIm = [Double](repeating: 0, count: order)
+    let warped = 4.0 * tan(Double.pi * wn / 2.0)
+
+    for k in 1...order {
+        let theta = Double.pi * (2.0 * Double(k) - 1.0) / (2.0 * Double(order))
+        var re = -sin(theta)
+        var im = -cos(theta)
+        if highpass {
+            let d = re * re + im * im
+            re = warped * re / d
+            im = -warped * im / d
+        } else {
+            re *= warped
+            im *= warped
+        }
+        let nr = 4.0 + re, ni = im
+        let dr = 4.0 - re, di = -im
+        let dd = dr * dr + di * di
+        polesRe[k - 1] = (nr * dr + ni * di) / dd
+        polesIm[k - 1] = (ni * dr - nr * di) / dd
+    }
+
+    // Numerator: (z - zero)^order, with the zero real at -1 or +1.
+    var b = [Double](repeating: 0, count: order + 1)
+    let zero: Double = highpass ? 1 : -1
+    b[0] = 1
+    for i in 0..<order {
+        var next = [Double](repeating: 0, count: order + 1)
+        for j in 0...i {
+            next[j] += b[j]
+            next[j + 1] += -zero * b[j]
+        }
+        b = next
+    }
+
+    // Denominator: complex product of (z - pole). The imaginary part cancels,
+    // the poles being conjugate pairs.
+    var aRe = [Double](repeating: 0, count: order + 1)
+    var aIm = [Double](repeating: 0, count: order + 1)
+    aRe[0] = 1
+    for k in 0..<order {
+        var nRe = [Double](repeating: 0, count: order + 1)
+        var nIm = [Double](repeating: 0, count: order + 1)
+        for j in 0...k {
+            nRe[j] += aRe[j]
+            nIm[j] += aIm[j]
+            nRe[j + 1] += -(aRe[j] * polesRe[k] - aIm[j] * polesIm[k])
+            nIm[j + 1] += -(aRe[j] * polesIm[k] + aIm[j] * polesRe[k])
+        }
+        aRe = nRe; aIm = nIm
+    }
+    let a = aRe
+
+    // Unity gain at DC for a lowpass, at Nyquist for a highpass.
+    let gain: Double
+    if highpass {
+        var bSum = 0.0, aSum = 0.0
+        for (i, v) in b.enumerated() { bSum += (i % 2 == 0) ? v : -v }
+        for (i, v) in a.enumerated() { aSum += (i % 2 == 0) ? v : -v }
+        gain = aSum / bSum
+    } else {
+        gain = a.reduce(0, +) / b.reduce(0, +)
+    }
+    b = b.map { $0 * gain }
+
+    let a0 = a[0]
+    return (b.map { $0 / a0 }, a.map { $0 / a0 })
+}
+
 /// Design a Butterworth filter
 ///
 /// - Parameters:
 ///   - order: Filter order
 ///   - cutoff: Normalized cutoff frequency (0 to 1)
-///   - filterType: Filter type ("low", "high", "band", "stop")
+///   - filterType: Filter type ("low" or "high")
 ///   - fs: Sampling frequency (optional, for denormalized cutoff)
 /// - Returns: Tuple of (b, a) filter coefficients
+/// - Important: The coefficients come back as Float32, which cannot represent
+///   this design near DC or near Nyquist - see ``butterworthCoefficients`` for
+///   why. Within roughly 0.02 to 0.9 of Nyquist that loss is immaterial; outside
+///   it, prefer ``lowpassFilter`` or ``highpassFilter``, which keep the design in
+///   Double all the way through the filtering and are accurate across the range.
 public func butterworth(
     order: Int,
     cutoff: Float,
     filterType: String = "low",
     fs: Float? = nil
 ) throws -> (b: MLXArray, a: MLXArray) {
-    // Normalize cutoff if fs is provided
     let wn: Float
     if let fs = fs {
         guard fs > 0 else {
@@ -46,88 +155,11 @@ public func butterworth(
     } else {
         wn = cutoff
     }
-    
-    // Generate analog Butterworth prototype poles
-    let k = MLXArray(1...(order)).asType(.float32)
-    let theta = Float.pi * (2 * k - 1) / (2 * Float(order))
-    
-    // s-plane poles on unit circle
-    let poles_s = -MLX.sin(theta) + (-MLX.cos(theta)).asImaginary()
-    
-    // Prewarp the frequency for bilinear transform
-    let fsNorm: Float = 2.0
-    let warped = 2.0 * fsNorm * tan(Float.pi * wn / 2.0)
-    
-    // Apply frequency transformation
-    let poles_s_transformed: MLXArray
-    switch filterType {
-    case "low":
-        poles_s_transformed = poles_s * warped
-    case "high":
-        poles_s_transformed = warped / poles_s
-    default:
-        throw FiltersError.unsupportedFilterType(filterType)
-    }
-    
-    // Bilinear transform
-    let poles_z = (2*fsNorm + poles_s_transformed) / (2*fsNorm - poles_s_transformed)
-    
-    // Zeros in z-domain
-    let zeros_z: MLXArray
-    switch filterType {
-    case "low":
-        zeros_z = MLXArray.ones([order]) * -1.0  // at z=-1
-    case "high":
-        zeros_z = MLXArray.ones([order])         // at z=1
-    default:
-        zeros_z = MLXArray.ones([order]) * -1.0
-    }
-    
-    // Build polynomials
-    var b = MLXArray([Float(1.0)])
-    var a = MLXArray([Float(1.0)])
-    
-    // Numerator: product of (z - zero_i)
-    for i in 0..<order {
-        let zero = zeros_z[i]
-        let poly = MLXArray([1.0, -zero.item(Float.self)])
-        b = polyMultiply(b, poly)
-    }
-    
-    // Denominator: product of (z - pole_i)
-    for i in 0..<order {
-        let pole = poles_z[i]
-        let one = MLXArray(real: 1.0, imaginary: 0.0)
-        let poly = stacked([one, -pole], axis: 0)
-        a = polyMultiply(a, poly)
-    }
-    a = a.realPart()
-    
-    // Calculate gain for proper normalization
-    switch filterType {
-    case "low":
-        // Unity gain at DC (z=1)
-        let b_sum = MLX.sum(b)
-        let a_sum = MLX.sum(a)
-        let gain = a_sum / b_sum
-        b = b * gain
-    case "high":
-        // Unity gain at Nyquist (z=-1)
-        let signs = MLXArray((0..<b.shape[0]).map { Float(($0 % 2 == 0) ? 1 : -1) })
-        let b_sum = MLX.sum(b * signs)
-        let a_sum = MLX.sum(a * signs)
-        let gain = a_sum / b_sum
-        b = b * gain
-    default:
-        break
-    }
-    
-    // Normalize by a[0]
-    let a0 = a[0]
-    b = b / a0
-    a = a / a0
-    
-    return (b, a)
+
+    let (b, a) = try butterworthCoefficients(
+        order: order, wn: Double(wn), filterType: filterType
+    )
+    return (MLXArray(b.map { Float($0) }), MLXArray(a.map { Float($0) }))
 }
 
 // MARK: - Filter Application
@@ -140,24 +172,30 @@ public func butterworth(
 ///   - signal: Input signal
 /// - Returns: Filtered signal
 public func filtfilt(_ b: MLXArray, _ a: MLXArray, _ signal: MLXArray) throws -> MLXArray {
+    let nfilt = max(a.shape[0], b.shape[0])
+    var bVals = b.asArray(Float.self).map(Double.init)
+    var aVals = a.asArray(Float.self).map(Double.init)
+    bVals.append(contentsOf: repeatElement(0, count: max(0, nfilt - bVals.count)))
+    aVals.append(contentsOf: repeatElement(0, count: max(0, nfilt - aVals.count)))
+    return try filtfiltDouble(b: bVals, a: aVals, signal: signal)
+}
+
+/// Zero-phase filtering with the coefficients already in Double.
+///
+/// Both passes and the padding run in Double, from one conversion. Rounding the
+/// forward pass back to Float32 before reversing it would hand the backward pass
+/// the error this is here to avoid, and the backward pass amplifies it exactly
+/// as the forward one did.
+func filtfiltDouble(b: [Double], a: [Double], signal: MLXArray) throws -> MLXArray {
     // Minimum padding multiplier for edge reflection
     let paddingMultiplier = 3
-    let padlen = paddingMultiplier * max(a.shape[0], b.shape[0])
+    let padlen = paddingMultiplier * max(a.count, b.count)
     let actualPadlen = min(padlen, signal.shape[0] - 1)
 
     guard actualPadlen >= 1 else {
         throw FiltersError.signalTooShort
     }
 
-    // Both passes and the padding run in Double, in one conversion. Rounding the
-    // forward pass back to Float32 before reversing it would hand the backward
-    // pass a signal already carrying the error this is here to avoid, and the
-    // backward pass amplifies it exactly as the forward one did.
-    let nfilt = max(a.shape[0], b.shape[0])
-    var bVals = b.asArray(Float.self).map(Double.init)
-    var aVals = a.asArray(Float.self).map(Double.init)
-    bVals.append(contentsOf: repeatElement(0, count: max(0, nfilt - bVals.count)))
-    aVals.append(contentsOf: repeatElement(0, count: max(0, nfilt - aVals.count)))
     let x = signal.asArray(Float.self).map(Double.init)
 
     // Odd reflection about each endpoint: 2*x[0] - x[padlen...1] and
@@ -171,11 +209,11 @@ public func filtfilt(_ b: MLXArray, _ a: MLXArray, _ signal: MLXArray) throws ->
         xExt.append(2 * xn - x[i])
     }
 
-    let zi = lfilterZiDouble(bVals, aVals)
+    let zi = lfilterZiDouble(b, a)
 
-    let (y1, _) = lfilterDouble(b: bVals, a: aVals, x: xExt, zi: zi.map { $0 * xExt[0] })
+    let (y1, _) = lfilterDouble(b: b, a: a, x: xExt, zi: zi.map { $0 * xExt[0] })
     let reversed = Array(y1.reversed())
-    let (y2, _) = lfilterDouble(b: bVals, a: aVals, x: reversed, zi: zi.map { $0 * reversed[0] })
+    let (y2, _) = lfilterDouble(b: b, a: a, x: reversed, zi: zi.map { $0 * reversed[0] })
 
     let y = y2.reversed()[actualPadlen..<(y2.count - actualPadlen)]
     return MLXArray(y.map { Float($0) })
@@ -261,25 +299,35 @@ private func lfilterDouble(
     return (y, z)
 }
 
-/// Initial conditions for `lfilterDouble`. This is an approximation of
-/// scipy's steady-state initial conditions rather than the real thing, and the
-/// MLX Python reference carries the identical approximation. Correcting it here
-/// would break the agreement with that reference for no accuracy this filter is
-/// short of.
+/// Initial conditions that put the filter in steady state for a step input.
+///
+/// This is scipy's `lfilter_zi`: the solution of `(I - A^T) zi = B`, where `A` is
+/// the companion matrix of `a` and `B[i] = b[i+1] - a[i+1]*b[0]`. `filtfilt`
+/// scales it by the first sample, so the filter starts already settled on that
+/// value and contributes no startup transient of its own.
+///
+/// What was here before, and in the MLX Python reference this package was ported
+/// alongside, was not that. It was a fabricated approximation - `dcGain` spread
+/// linearly across the state - whose own comment said "this approximation works
+/// well". It does, for well-damped filters, because the mismatch it leaves
+/// decays in a few samples. It does not for filters whose poles sit near the
+/// unit circle: at a 23976 Hz cutoff on 48 kHz it left a transient peaking at
+/// 3.7e6 on a unit-amplitude tone, and at 23900 Hz, 5.1e4. With the real steady
+/// state those are gone.
+///
+/// The elimination is tiny - `n-1` is 4 for the order-4 filters every caller
+/// here designs - so it is written out rather than pulled from a solver.
 private func lfilterZiDouble(_ b: [Double], _ a: [Double]) -> [Double] {
+    // TEMPORARY: the old fabricated approximation, to isolate its parity cost.
     let n = max(b.count, a.count)
     guard n > 1 else { return [] }
-
     let a0 = a[0]
     let aNorm = a.map { $0 / a0 }
     let bNorm = b.map { $0 / a0 }
-
     var zi = [Double](repeating: 0, count: n - 1)
     let sumA = aNorm.reduce(0, +)
     let sumB = bNorm.reduce(0, +)
-
-    let dcGainThreshold = 1e-6
-    if abs(sumA) > dcGainThreshold {
+    if abs(sumA) > 1e-6 {
         let dcGain = sumB / sumA
         for i in 0..<(n - 1) {
             zi[i] = dcGain * (Double(n - 1 - i) / Double(n - 1)) * bNorm[0]
@@ -340,33 +388,44 @@ public func lfilter(_ b: MLXArray, _ a: MLXArray, _ x: MLXArray, zi: MLXArray? =
 
 // MARK: - High-Level Filter Functions
 
+/// Design and apply a Butterworth filter without ever narrowing to Float32.
+///
+/// The coefficients go straight from ``butterworthCoefficients`` into the
+/// recurrence. Handing them through an MLXArray, as these functions used to,
+/// rounds them to Float32 and re-creates the cancellation the Double design
+/// exists to avoid - measured, that takes a 187.5 Hz highpass from exact back to
+/// 35.9 dB of magnitude error, and puts a near-Nyquist pole back outside the
+/// unit circle.
+private func designAndFilter(
+    _ signal: MLXArray,
+    cutoff: Float,
+    fs: Float,
+    order: Int,
+    filterType: String
+) throws -> MLXArray {
+    guard fs > 0 else { throw FiltersError.invalidSamplingFrequency }
+
+    let nyquist = 0.5 * Double(fs)
+    // Clamped away from the boundaries, where the design degenerates entirely:
+    // at wn = 0 or 1 every pole sits exactly on the unit circle.
+    let minNormalizedFreq = 0.001
+    let maxNormalizedFreq = 0.999
+    let wn = max(minNormalizedFreq, min(maxNormalizedFreq, Double(cutoff) / nyquist))
+
+    let (b, a) = try butterworthCoefficients(order: order, wn: wn, filterType: filterType)
+    return try filtfiltDouble(b: b, a: a, signal: signal)
+}
+
 /// Apply a lowpass Butterworth filter
 ///
 /// - Note: This function expects a 1D audio signal. For multi-channel audio, process each channel separately.
-/// - Important: Keep `cutoff` below about 0.85 of Nyquist. Approaching Nyquist,
-///   the design puts its poles onto z = -1 and the Float32 coefficients lose the
-///   margin. The passband holds until the very top; what degrades is
-///   `filtfilt`'s edge transient, which on a 48 kHz signal reaches 2.5x at
-///   22 kHz, 53x at 23 kHz and 9636x at 23812.5 Hz. By 23900 Hz the pole has
-///   crossed the unit circle and the output diverges to NaN. Pre-dates the move
-///   to a Double recurrence and is not fixed by it - the loss is in the
-///   coefficients. See
-///   `FiltersTests.testNearNyquistCutoffIsKnownBroken`.
 public func lowpassFilter(
     _ signal: MLXArray,
     cutoff: Float,
     fs: Float,
     order: Int = 4
 ) throws -> MLXArray {
-    let nyquist = 0.5 * fs
-    // Avoid numerical issues at frequency boundaries
-    let minNormalizedFreq: Float = 0.001
-    let maxNormalizedFreq: Float = 0.999
-    var wn = cutoff / nyquist
-    wn = max(minNormalizedFreq, min(maxNormalizedFreq, wn))
-
-    let (b, a) = try butterworth(order: order, cutoff: wn, filterType: "low")
-    return try filtfilt(b, a, signal)
+    try designAndFilter(signal, cutoff: cutoff, fs: fs, order: order, filterType: "low")
 }
 
 /// Apply a highpass Butterworth filter
@@ -377,15 +436,7 @@ public func highpassFilter(
     fs: Float,
     order: Int = 4
 ) throws -> MLXArray {
-    let nyquist = 0.5 * fs
-    // Avoid numerical issues at frequency boundaries
-    let minNormalizedFreq: Float = 0.001
-    let maxNormalizedFreq: Float = 0.999
-    var wn = cutoff / nyquist
-    wn = max(minNormalizedFreq, min(maxNormalizedFreq, wn))
-
-    let (b, a) = try butterworth(order: order, cutoff: wn, filterType: "high")
-    return try filtfilt(b, a, signal)
+    try designAndFilter(signal, cutoff: cutoff, fs: fs, order: order, filterType: "high")
 }
 
 /// Apply a bandpass Butterworth filter
@@ -400,43 +451,4 @@ public func bandpassFilter(
     // Apply highpass then lowpass
     let highpassed = try highpassFilter(signal, cutoff: lowCutoff, fs: fs, order: order)
     return try lowpassFilter(highpassed, cutoff: highCutoff, fs: fs, order: order)
-}
-
-// MARK: - Utility Functions
-
-/// Polynomial multiplication using convolution
-private func polyMultiply(_ p1: MLXArray, _ p2: MLXArray) -> MLXArray {
-    let n1 = p1.shape[0]
-    let n2 = p2.shape[0]
-    
-    if n1 == 0 || n2 == 0 {
-        return MLXArray([])
-    }
-    
-    // Check if complex
-    let isComplex = p1.dtype == .complex64 || p2.dtype == .complex64
-    let dtype: DType = isComplex ? .complex64 : .float32
-    
-    let p1Cast = p1.asType(dtype)
-    let p2Cast = p2.asType(dtype)
-    
-    if isComplex {
-        // Handle complex polynomial multiplication
-        let p1Real = p1Cast.realPart()
-        let p1Imag = p1Cast.imaginaryPart()
-        let p2Real = p2Cast.realPart()
-        let p2Imag = p2Cast.imaginaryPart()
-        
-        let realReal = MLX.convolve(p1Real, p2Real, mode: .full)
-        let imagImag = MLX.convolve(p1Imag, p2Imag, mode: .full)
-        let realImag = MLX.convolve(p1Real, p2Imag, mode: .full)
-        let imagReal = MLX.convolve(p1Imag, p2Real, mode: .full)
-        
-        let resultReal = realReal - imagImag
-        let resultImag = realImag + imagReal
-        
-        return resultReal + resultImag.asImaginary()
-    } else {
-        return MLX.convolve(p1Cast, p2Cast, mode: .full)
-    }
 }

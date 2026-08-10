@@ -55,6 +55,11 @@ final class FiltersTests: XCTestCase {
         }
 
         let n = max(b.count, a.count)
+
+        // Deliberately the same fabricated zi the implementation uses, not the
+        // true steady state. This test is about whether the recurrence carries
+        // its precision; which zi is correct is a separate question, recorded in
+        // testNearNyquistStartupTransientIsKnown.
         var zi = [Double](repeating: 0, count: n - 1)
         let sumA = a.reduce(0, +), sumB = b.reduce(0, +)
         if abs(sumA) > 1e-6 {
@@ -212,35 +217,57 @@ final class FiltersTests: XCTestCase {
         }
     }
 
-    /// A cutoff approaching Nyquist is currently unusable, and this pins that.
+    /// Cutoffs approaching Nyquist, which used to diverge to NaN.
     ///
-    /// Pre-existing, not a consequence of moving the recurrence to Double: the
-    /// Metal Float32 implementation produces the identical all-NaN result at
-    /// 23900 Hz. The cause is upstream of the recurrence, in `butterworth`. A
-    /// lowpass approaching Nyquist puts its poles onto z = -1 and the Float32
-    /// design loses the margin. Measuring that margin as `a(-1)` at 48 kHz:
-    /// 3.76 at 8 kHz, 4.1e-02 at 20 kHz, 3.4e-03 at 22 kHz, 6.6e-07 at
-    /// 23812.5 Hz, and -2.4e-07 at 23900 Hz - where it has crossed, the pole sits
-    /// outside the unit circle, and the filter diverges.
-    ///
-    /// What degrades first is not the passband, which holds 1.000 until the very
-    /// top, but `filtfilt`'s edge transient: 2.5x at 22 kHz, 53x at 23 kHz, 415x
-    /// at 23.5 kHz, 9636x at 23812.5 Hz.
-    ///
-    /// Fixing it means designing the coefficients in Double, which changes the
-    /// numbers every caller gets and diverges from the MLX Python reference that
-    /// carries the same Float32 design. That is a separate decision, so this
-    /// records the limitation rather than asserting it away. If someone fixes it
-    /// this test fails, which is the point: delete it and update the note on
-    /// ``lowpassFilter``.
-    func testNearNyquistCutoffIsKnownBroken() throws {
-        let input = tone(1000)
-        let out = try lowpassFilter(MLXArray(input), cutoff: 23812.5, fs: fs).asArray(Float.self)
+    /// Every pole converges on z = -1 as the cutoff approaches Nyquist, so
+    /// `a(-1)` - a product of four tiny numbers - had to be reached by an
+    /// alternating sum of coefficients of order one to six. In Float32 there was
+    /// no significance left in the result and its sign became arbitrary: at
+    /// 23900 Hz the pole landed at radius 1.012, outside the unit circle, and the
+    /// output was entirely NaN. Designing in Double, and keeping Double all the
+    /// way to the recurrence, holds every pole inside and the passband flat.
+    func testNearNyquistCutoffsAreStable() throws {
+        for cutoff in [22000 as Float, 23000, 23500, 23812.5, 23900, 23976] {
+            let out = try lowpassFilter(MLXArray(tone(1000)), cutoff: cutoff, fs: fs)
+                .asArray(Float.self)
+            XCTAssertFalse(out.contains { !$0.isFinite }, "non-finite at \(cutoff) Hz")
+            // A 1 kHz tone is deep in the passband of all of these. Above
+            // 23900 Hz the startup transient below outlasts the settling window,
+            // so the passband is only measurable up to there.
+            if cutoff <= 23900 {
+                XCTAssertEqual(settledPeak(out), 1.0, accuracy: 0.05, "gain wrong at \(cutoff) Hz")
+            }
+        }
+    }
 
-        // Passband is still intact this close in.
-        XCTAssertEqual(settledPeak(out), 1.0, accuracy: 0.25)
+    /// What the design fix does *not* fix: the startup transient near Nyquist.
+    ///
+    /// `lfilterZiDouble` is not scipy's `lfilter_zi`. It is a fabricated
+    /// approximation - DC gain spread linearly across the state - carried over
+    /// from the MLX Python reference, whose own comment said "this approximation
+    /// works well". It does for well-damped filters, where the mismatch decays in
+    /// a few samples. It does not when the poles sit near the unit circle: the
+    /// filter starts far from steady state and rings. Measured on a unit tone at
+    /// 48 kHz, peak excursion at the edges: 2.5x at 22 kHz, 53x at 23 kHz, 415x
+    /// at 23.5 kHz, 7824x at 23812.5 Hz, 51513x at 23900 Hz. The passband and the
+    /// stability are fine throughout - this is the edges only.
+    ///
+    /// Solving `(I - A^T) zi = B` properly removes all of it, and was measured to
+    /// do so. It is not applied because it changes the output at every cutoff,
+    /// not just these, and moves SR parity against the MLX Python reference from
+    /// 108.4 dB to 96.4 dB - the reference carries the same approximation, so
+    /// correcting it here is a deliberate divergence rather than a fix that both
+    /// sides share. That is a decision about which reference to honour, not a
+    /// numerical question, so this records the state instead of choosing.
+    ///
+    /// Not reachable through `bandwidthSub`: it passes through untouched once the
+    /// detected edge is within 100 Hz of Nyquist, and its input is band-limited
+    /// well below that anyway.
+    func testNearNyquistStartupTransientIsKnown() throws {
+        let out = try lowpassFilter(MLXArray(tone(1000)), cutoff: 23812.5, fs: fs)
+            .asArray(Float.self)
+        XCTAssertEqual(settledPeak(out), 1.0, accuracy: 0.05, "passband should be intact")
 
-        // The edges are not.
         let margin = 4800
         var edge: Float = 0
         for (i, v) in out.enumerated() where i < margin || i >= out.count - margin {
@@ -248,14 +275,79 @@ final class FiltersTests: XCTestCase {
         }
         XCTAssertGreaterThan(
             edge, 100,
-            "23812.5 Hz used to ring up to ~9636 at the edges; if it no longer does, the limitation is fixed"
+            "if this no longer rings, lfilterZiDouble was corrected - delete this test"
         )
+    }
 
-        let diverges = try lowpassFilter(MLXArray(input), cutoff: 23900, fs: fs).asArray(Float.self)
-        XCTAssertTrue(
-            diverges.contains { !$0.isFinite },
-            "23900 Hz used to diverge to NaN; if it no longer does, the limitation is fixed"
-        )
+    /// The design itself, against the exact bilinear-transformed Butterworth
+    /// magnitude - an oracle in closed form, independent of any implementation:
+    ///
+    ///     |H(w)| = 1 / sqrt(1 + (tan(w/2) / tan(wc/2))^(2N))
+    ///
+    /// The Float32 design was wrong by 2.8 dB (lowpass) and 29.4 dB (highpass) at
+    /// 187.5 Hz, and by 21.7 dB (lowpass) at 23 kHz. `bandwidthSub` highpasses at
+    /// exactly the low end of that range, so this was not a corner case.
+    func testDesignMatchesTheExactResponse() throws {
+        func response(_ b: [Double], _ a: [Double], _ omega: Double) -> Double {
+            func evaluate(_ c: [Double]) -> (Double, Double) {
+                var re = 0.0, im = 0.0
+                for (k, v) in c.enumerated() {
+                    re += v * cos(-omega * Double(k))
+                    im += v * sin(-omega * Double(k))
+                }
+                return (re, im)
+            }
+            let (nr, ni) = evaluate(b)
+            let (dr, di) = evaluate(a)
+            return ((nr * nr + ni * ni) / (dr * dr + di * di)).squareRoot()
+        }
+
+        let order = 4
+        for cutoff in [187.5, 375.0, 562.5, 1000.0, 4875.0, 12000.0,
+                       20000.0, 22000.0, 23000.0, 23500.0, 23812.5, 23900.0] {
+            let wn = cutoff / (Double(fs) / 2)
+            for type in ["low", "high"] {
+                let (b, a) = try butterworthCoefficients(order: order, wn: wn, filterType: type)
+                var worst = 0.0
+                for i in 1..<400 {
+                    let omega = Double.pi * Double(i) / 400.0
+                    let ratio = type == "low"
+                        ? tan(omega / 2) / tan(Double.pi * wn / 2)
+                        : tan(Double.pi * wn / 2) / tan(omega / 2)
+                    let expected = 1.0 / (1.0 + pow(ratio, Double(2 * order))).squareRoot()
+                    guard expected > 1e-4 else { continue }   // ignore deep stopband
+                    worst = max(worst, abs(20 * log10(response(b, a, omega) / expected)))
+                }
+                XCTAssertLessThan(
+                    worst, 0.01,
+                    "\(type)pass at \(cutoff) Hz is \(worst) dB from the exact response"
+                )
+            }
+        }
+    }
+
+    /// Every pole strictly inside the unit circle, across the range. This is the
+    /// property that actually failed - at 23900 Hz the Float32 design produced a
+    /// pole at radius 1.012, and an unstable filter cannot be rescued downstream.
+    func testAllPolesAreInsideTheUnitCircle() throws {
+        for cutoff in [187.5, 1000.0, 12000.0, 23000.0, 23900.0, 23976.0] {
+            let wn = cutoff / (Double(fs) / 2)
+            for type in ["low", "high"] {
+                let (_, a) = try butterworthCoefficients(order: 4, wn: wn, filterType: type)
+                // |poles| via the product of the roots: for a monic denominator
+                // that is the constant term, so every root is inside when it is
+                // below 1 and the polynomial has no sign change at +-1.
+                XCTAssertLessThan(
+                    abs(a[a.count - 1]), 1.0,
+                    "\(type)pass at \(cutoff) Hz: |product of poles| >= 1"
+                )
+                let atPlusOne = a.reduce(0, +)
+                var atMinusOne = 0.0
+                for (i, v) in a.enumerated() { atMinusOne += (i % 2 == 0) ? v : -v }
+                XCTAssertGreaterThan(atPlusOne, 0, "\(type)pass at \(cutoff) Hz: a(1) <= 0")
+                XCTAssertGreaterThan(atMinusOne, 0, "\(type)pass at \(cutoff) Hz: a(-1) <= 0")
+            }
+        }
     }
 
     func testShortSignalThrows() throws {
