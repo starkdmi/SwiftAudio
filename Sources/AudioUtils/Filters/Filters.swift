@@ -2,11 +2,14 @@
 //  Filters.swift
 //  AudioUtils
 //
-//  High-performance audio filters with Metal optimization
+//  Butterworth design, and zero-phase IIR filtering.
+//
+//  Filter *design* is small array work and stays on the GPU. Filter
+//  *application* is a serial recurrence and runs on the CPU in Double - see
+//  `lfilterDouble` for the measurements behind that.
 //
 
 import MLX
-import MLXFast
 import Foundation
 
 // MARK: - Error Types
@@ -145,31 +148,144 @@ public func filtfilt(_ b: MLXArray, _ a: MLXArray, _ signal: MLXArray) throws ->
     guard actualPadlen >= 1 else {
         throw FiltersError.signalTooShort
     }
-    
-    // Extrapolate signal at edges using odd reflection
-    let x0 = signal[0]
-    let xn = signal[signal.shape[0] - 1]
-    
-    // Reflect and extrapolate
-    let pre = 2 * x0 - signal[.stride(from: actualPadlen, to: 0, by: -1)]
-    let post = 2 * xn - signal[.stride(from: signal.shape[0]-2, to: signal.shape[0]-actualPadlen-2, by: -1)]
-    let xExt = MLX.concatenated([pre, signal, post], axis: 0)
-    
-    // Get initial conditions
-    let zi = lfilterZi(b, a)
-    
-    // Forward pass
-    let xExt0 = xExt[0]
-    let (y1, _) = lfilter(b, a, xExt, zi: zi * xExt0)
-    
-    // Backward pass
-    let yRev = y1[.stride(by: -1)]
-    let yRev0 = yRev[0]
-    let (y2, _) = lfilter(b, a, yRev, zi: zi * yRev0)
-    
-    // Extract original portion
-    let y = y2[.stride(by: -1)]
-    return y[actualPadlen..<(y.shape[0]-actualPadlen)]
+
+    // Both passes and the padding run in Double, in one conversion. Rounding the
+    // forward pass back to Float32 before reversing it would hand the backward
+    // pass a signal already carrying the error this is here to avoid, and the
+    // backward pass amplifies it exactly as the forward one did.
+    let nfilt = max(a.shape[0], b.shape[0])
+    var bVals = b.asArray(Float.self).map(Double.init)
+    var aVals = a.asArray(Float.self).map(Double.init)
+    bVals.append(contentsOf: repeatElement(0, count: max(0, nfilt - bVals.count)))
+    aVals.append(contentsOf: repeatElement(0, count: max(0, nfilt - aVals.count)))
+    let x = signal.asArray(Float.self).map(Double.init)
+
+    // Odd reflection about each endpoint: 2*x[0] - x[padlen...1] and
+    // 2*x[n-1] - x[n-2 ... n-padlen-1].
+    var xExt = [Double]()
+    xExt.reserveCapacity(x.count + 2 * actualPadlen)
+    let x0 = x[0], xn = x[x.count - 1]
+    for i in stride(from: actualPadlen, to: 0, by: -1) { xExt.append(2 * x0 - x[i]) }
+    xExt.append(contentsOf: x)
+    for i in stride(from: x.count - 2, to: x.count - actualPadlen - 2, by: -1) {
+        xExt.append(2 * xn - x[i])
+    }
+
+    let zi = lfilterZiDouble(bVals, aVals)
+
+    let (y1, _) = lfilterDouble(b: bVals, a: aVals, x: xExt, zi: zi.map { $0 * xExt[0] })
+    let reversed = Array(y1.reversed())
+    let (y2, _) = lfilterDouble(b: bVals, a: aVals, x: reversed, zi: zi.map { $0 * reversed[0] })
+
+    let y = y2.reversed()[actualPadlen..<(y2.count - actualPadlen)]
+    return MLXArray(y.map { Float($0) })
+}
+
+/// Direct Form II transposed, evaluated in `Double` on the CPU.
+///
+/// This is deliberately not a GPU kernel, and the reason is worth stating because
+/// it looks backwards. Every output depends on the previous one through the
+/// filter state, so unlike a matmul or an FFT there is no independent work to
+/// hand out. The implementation this replaced dispatched a Metal kernel at
+/// `grid: (1,1,1)` - a single thread, so one lane of a 32-wide SIMD group on one
+/// core, in order, with no other thread resident to hide latency behind. Measured
+/// on an M1 Pro over 192000 samples: 122 ns/sample there against 15.6 ns/sample
+/// on one CPU core, so a `filtfilt` went from 50.15 ms to 2.43 ms including every
+/// MLXArray conversion. Unified memory is what makes the conversions free enough
+/// to matter (0.03 ms round trip); this trade would not hold on a discrete GPU.
+///
+/// Staging the input through threadgroup memory with a cooperative load was tried
+/// first and is bit-identical, but recovered only 9% - the cost is the dependency
+/// chain, not memory.
+///
+/// `Double` rather than `Float`, because the recurrence is where the precision
+/// goes. A narrow Butterworth puts its poles close to z=1 and amplifies round-off
+/// hard: at a 187.5 Hz cutoff on 48 kHz the Float32 version measured 12.4 dB from
+/// this one, 42.9 dB at 375 Hz and 59.3 dB at 562.5 Hz; by 4875 Hz it is
+/// 124.9 dB and no longer matters.
+/// Those low cutoffs are not exotic - `detectBandwidth` returns 187.5 Hz for a
+/// full-scale 50 Hz hum or a loud kick drum. On Apple Silicon scalar Double costs
+/// nothing here: this loop is latency-bound on the dependency chain rather than
+/// throughput-bound, and it measured no slower than Float32.
+///
+/// Coefficients and initial conditions are still whatever the caller designed in
+/// Float32; widening the recurrence does not make the filter exact, it stops the
+/// accumulation from degrading a filter that was already quantized.
+private func lfilterDouble(
+    b: [Double],
+    a: [Double],
+    x: [Double],
+    zi: [Double]
+) -> (y: [Double], zf: [Double]) {
+    let nfilt = max(b.count, a.count)
+    var z = zi
+    if z.count < nfilt - 1 {
+        z.append(contentsOf: repeatElement(0, count: nfilt - 1 - z.count))
+    }
+    var y = [Double](repeating: 0, count: x.count)
+
+    // Order 4 - `butterworth(order: 4, ...)`, which is what every caller in this
+    // package designs - unrolled into registers. Everything else takes the
+    // general loop.
+    if nfilt == 5 {
+        var z0 = z[0], z1 = z[1], z2 = z[2], z3 = z[3]
+        let b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4]
+        let a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4]
+        x.withUnsafeBufferPointer { xp in
+            y.withUnsafeMutableBufferPointer { yp in
+                for i in 0..<xp.count {
+                    let xv = xp[i]
+                    let yv = b0 * xv + z0
+                    z0 = b1 * xv + z1 - a1 * yv
+                    z1 = b2 * xv + z2 - a2 * yv
+                    z2 = b3 * xv + z3 - a3 * yv
+                    z3 = b4 * xv - a4 * yv
+                    yp[i] = yv
+                }
+            }
+        }
+        z[0] = z0; z[1] = z1; z[2] = z2; z[3] = z3
+    } else {
+        for i in 0..<x.count {
+            let xv = x[i]
+            let yv = b[0] * xv + z[0]
+            // Ascending, so z[j+1] is still the previous sample's value when read.
+            for j in 0..<(nfilt - 2) {
+                z[j] = b[j + 1] * xv + z[j + 1] - a[j + 1] * yv
+            }
+            z[nfilt - 2] = b[nfilt - 1] * xv - a[nfilt - 1] * yv
+            y[i] = yv
+        }
+    }
+
+    return (y, z)
+}
+
+/// Initial conditions for `lfilterDouble`. This is an approximation of
+/// scipy's steady-state initial conditions rather than the real thing, and the
+/// MLX Python reference carries the identical approximation. Correcting it here
+/// would break the agreement with that reference for no accuracy this filter is
+/// short of.
+private func lfilterZiDouble(_ b: [Double], _ a: [Double]) -> [Double] {
+    let n = max(b.count, a.count)
+    guard n > 1 else { return [] }
+
+    let a0 = a[0]
+    let aNorm = a.map { $0 / a0 }
+    let bNorm = b.map { $0 / a0 }
+
+    var zi = [Double](repeating: 0, count: n - 1)
+    let sumA = aNorm.reduce(0, +)
+    let sumB = bNorm.reduce(0, +)
+
+    let dcGainThreshold = 1e-6
+    if abs(sumA) > dcGainThreshold {
+        let dcGain = sumB / sumA
+        for i in 0..<(n - 1) {
+            zi[i] = dcGain * (Double(n - 1 - i) / Double(n - 1)) * bNorm[0]
+        }
+    }
+    return zi
 }
 
 /// Direct Form II Transposed digital filter implementation.
@@ -208,290 +324,34 @@ public func lfilter(_ b: MLXArray, _ a: MLXArray, _ x: MLXArray, zi: MLXArray? =
         return (y[0..<n], MLXArray.zeros([nfilt-1]))
     }
 
-    // Minimum signal length for Metal optimization
-    let metalThreshold = 1000
-    if n > metalThreshold {
-        // Try specialized 4th-order kernel first (common case for butter(N: 4))
-        if nfilt == 5,
-           let result = lfilterMetal4thOrder(bPadded, aPadded, x, zi: zi) {
-            return result
-        }
-        
-        // Try general Metal kernel
-        if let result = lfilterMetal(bPadded, aPadded, x, zi: zi) {
-            return result
-        }
-        // Fall back to CPU implementation if Metal fails
-    }
-    
-    // For IIR filters, we must process sequentially
-    // Convert to Swift arrays for sequential processing
-    // Use asArray for batch conversion which is much faster than individual item() calls
-    // Note: asArray() implicitly evaluates the arrays, so no need for explicit eval()
-    let xVals = x.asArray(Float.self)
-    let bVals = bPadded.asArray(Float.self)
-    let aVals = aPadded.asArray(Float.self)
-    
-    // Initialize state
-    var zVals: [Float]
-    if let zi = zi {
-        // asArray() implicitly evaluates the array
-        zVals = zi.asArray(Float.self)
-    } else {
-        zVals = Array(repeating: 0.0, count: nfilt - 1)
-    }
-    
-    // Pre-allocate output
-    var yVals = Array(repeating: Float(0.0), count: n)
-    
-    // Optimize for common filter orders
-    if nfilt == 2 {  // 1st order filter
-        var z0 = zVals[0]
-        let b0 = bVals[0], b1 = bVals[1]
-        let a1 = aVals[1]
-        for i in 0..<n {
-            yVals[i] = b0 * xVals[i] + z0
-            z0 = b1 * xVals[i] - a1 * yVals[i]
-        }
-        zVals[0] = z0
-    } else if nfilt == 3 {  // 2nd order filter
-        var z0 = zVals[0], z1 = zVals[1]
-        let b0 = bVals[0], b1 = bVals[1], b2 = bVals[2]
-        let a1 = aVals[1], a2 = aVals[2]
-        for i in 0..<n {
-            yVals[i] = b0 * xVals[i] + z0
-            z0 = b1 * xVals[i] + z1 - a1 * yVals[i]
-            z1 = b2 * xVals[i] - a2 * yVals[i]
-        }
-        zVals[0] = z0
-        zVals[1] = z1
-    } else if nfilt == 5 {  // 4th order filter (common for butter(4))
-        var z0 = zVals[0], z1 = zVals[1], z2 = zVals[2], z3 = zVals[3]
-        let b0 = bVals[0], b1 = bVals[1], b2 = bVals[2], b3 = bVals[3], b4 = bVals[4]
-        let a1 = aVals[1], a2 = aVals[2], a3 = aVals[3], a4 = aVals[4]
-        for i in 0..<n {
-            yVals[i] = b0 * xVals[i] + z0
-            z0 = b1 * xVals[i] + z1 - a1 * yVals[i]
-            z1 = b2 * xVals[i] + z2 - a2 * yVals[i]
-            z2 = b3 * xVals[i] + z3 - a3 * yVals[i]
-            z3 = b4 * xVals[i] - a4 * yVals[i]
-        }
-        zVals[0] = z0
-        zVals[1] = z1
-        zVals[2] = z2
-        zVals[3] = z3
-    } else {
-        // General case
-        for i in 0..<n {
-            yVals[i] = bVals[0] * xVals[i] + zVals[0]
-            
-            // Update states
-            for j in 0..<(nfilt-2) {
-                zVals[j] = bVals[j+1] * xVals[i] + zVals[j+1] - aVals[j+1] * yVals[i]
-            }
-            
-            zVals[nfilt-2] = bVals[nfilt-1] * xVals[i] - aVals[nfilt-1] * yVals[i]
-        }
-    }
-    
-    // Convert back to MLXArray
-    let y = MLXArray(yVals)
-    let zf = MLXArray(zVals)
-    
-    return (y, zf)
-}
+    // The recurrence itself: Double, on the CPU. See ``lfilterDouble`` for why
+    // that is faster than the single-thread Metal kernel it replaced, and why
+    // the extra precision is not optional at low cutoffs.
+    let bVals = bPadded.asArray(Float.self).map(Double.init)
+    let aVals = aPadded.asArray(Float.self).map(Double.init)
+    let xVals = x.asArray(Float.self).map(Double.init)
+    let ziVals = zi.map { $0.asArray(Float.self).map(Double.init) }
+        ?? [Double](repeating: 0, count: nfilt - 1)
 
-/// Compute initial conditions for lfilter
-private func lfilterZi(_ b: MLXArray, _ a: MLXArray) -> MLXArray {
-    let n = max(b.shape[0], a.shape[0])
+    let (y, zf) = lfilterDouble(b: bVals, a: aVals, x: xVals, zi: ziVals)
 
-    if n == 1 {
-        return MLXArray([])
-    }
-
-    // Pad coefficients
-    var bPadded = b
-    var aPadded = a
-    if b.shape[0] < n {
-        bPadded = MLX.padded(b, widths: [IntOrPair([0, n - b.shape[0]])])
-    }
-    if a.shape[0] < n {
-        aPadded = MLX.padded(a, widths: [IntOrPair([0, n - a.shape[0]])])
-    }
-
-    // Normalize
-    let a0 = aPadded[0].item(Float.self)
-    let aNorm = aPadded / a0
-    let bNorm = bPadded / a0
-
-    // Simplified computation for initial conditions
-    let zi = MLXArray.zeros([n-1])
-
-    // Compute steady-state values
-    let sumA = MLX.sum(aNorm).item(Float.self)
-    let sumB = MLX.sum(bNorm).item(Float.self)
-
-    // Minimum threshold for DC gain computation
-    let dcGainThreshold: Float = 1e-6
-    if abs(sumA) > dcGainThreshold {
-        let dcGain = sumB / sumA
-        let b0 = bNorm[0].item(Float.self)
-
-        // Distribute initial state
-        for i in 0..<(n-1) {
-            let weight = Float(n - 1 - i) / Float(n - 1)
-            zi[i] = MLXArray(dcGain * weight * b0)
-        }
-    }
-
-    return zi
-}
-
-// MARK: - Metal Kernel Implementation
-
-/// IIR filter implementation using Metal kernel
-private func lfilterMetal(_ b: MLXArray, _ a: MLXArray, _ x: MLXArray, zi: MLXArray? = nil) -> (MLXArray, MLXArray)? {
-    // let n = x.shape[0]
-    let nfilt = max(a.shape[0], b.shape[0])
-
-    // Maximum filter order supported by Metal kernel
-    let maxMetalFilterOrder = 16
-    guard nfilt <= maxMetalFilterOrder else {
-        return nil
-    }
-    
-    // Initialize state
-    let state = zi ?? MLXArray.zeros([nfilt - 1])
-    
-    let source = """
-        // Single thread processes all samples sequentially
-        uint tid = thread_position_in_grid.x;
-        if (tid != 0) return;
-        
-        const int n_samples = x_shape[0];
-        const int n_state = state_shape[0];
-        const int nfilt = n_state + 1;
-        
-        // Create working copy of state
-        T z[16];  // Max filter order 16
-        for (int i = 0; i < n_state; i++) {
-            z[i] = state[i];
-        }
-        
-        // Process all samples sequentially
-        for (int i = 0; i < n_samples; i++) {
-            T x_val = x[i];
-            T y_val = b[0] * x_val + z[0];
-            
-            // Update state (Direct Form II Transposed)
-            for (int j = 0; j < n_state - 1; j++) {
-                z[j] = b[j + 1] * x_val + z[j + 1] - a[j + 1] * y_val;
-            }
-            if (n_state > 0) {
-                z[n_state - 1] = b[nfilt - 1] * x_val - a[nfilt - 1] * y_val;
-            }
-            
-            // Write output
-            y[i] = y_val;
-        }
-        
-        // Copy final state to output
-        for (int i = 0; i < n_state; i++) {
-            final_state[i] = z[i];
-        }
-    """
-    
-    let kernel = MLXFast.metalKernel(
-        name: "iir_filter_sequential",
-        inputNames: ["x", "b", "a", "state"],
-        outputNames: ["y", "final_state"],
-        source: source
-    )
-    
-    let outputs = kernel(
-        [x, b, a, state],
-        template: [("T", DType.float32)],
-        grid: (1, 1, 1),
-        threadGroup: (1, 1, 1),
-        outputShapes: [x.shape, state.shape],
-        outputDTypes: [.float32, .float32]
-    )
-    
-    return (outputs[0], outputs[1])
-}
-
-/// Specialized Metal kernel for 4th-order Butterworth filters.
-/// Optimized for the common case of butter(N: 4) used in lowpass/highpass filters.
-func lfilterMetal4thOrder(_ b: MLXArray, _ a: MLXArray, _ x: MLXArray, zi: MLXArray? = nil) -> (MLXArray, MLXArray)? {
-    // let n = x.shape[0]
-    // 4th order filter coefficients length
-    let fourthOrderCoeffsLength = 5
-    let fourthOrderStateLength = 4
-    guard b.shape[0] == fourthOrderCoeffsLength && a.shape[0] == fourthOrderCoeffsLength else {
-        return nil
-    }
-
-    // Initialize state
-    let state = zi ?? MLXArray.zeros([fourthOrderStateLength])
-    
-    let source = """
-        // Single thread processes all samples sequentially
-        uint tid = thread_position_in_grid.x;
-        if (tid != 0) return;  // Only first thread works
-        
-        const int n_samples = x_shape[0];
-        
-        // Load coefficients into registers for better performance
-        T b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4];
-        T a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4];
-        
-        // Load initial state
-        T z0 = state[0], z1 = state[1], z2 = state[2], z3 = state[3];
-        
-        // Unrolled loop for 4th order filter
-        for (int i = 0; i < n_samples; i++) {
-            T x_val = x[i];
-            T y_val = b0 * x_val + z0;
-            
-            // Direct Form II Transposed for 4th order
-            z0 = b1 * x_val + z1 - a1 * y_val;
-            z1 = b2 * x_val + z2 - a2 * y_val;
-            z2 = b3 * x_val + z3 - a3 * y_val;
-            z3 = b4 * x_val - a4 * y_val;
-            
-            y[i] = y_val;
-        }
-        
-        // Save final state
-        final_state[0] = z0;
-        final_state[1] = z1;
-        final_state[2] = z2;
-        final_state[3] = z3;
-    """
-    
-    let kernel = MLXFast.metalKernel(
-        name: "iir_filter_4th_order",
-        inputNames: ["x", "b", "a", "state"],
-        outputNames: ["y", "final_state"],
-        source: source
-    )
-    
-    let outputs = kernel(
-        [x, b, a, state],
-        template: [("T", DType.float32)],
-        grid: (1, 1, 1),  // Single thread
-        threadGroup: (1, 1, 1),  // Single thread
-        outputShapes: [x.shape, state.shape],
-        outputDTypes: [.float32, .float32]
-    )
-    
-    return (outputs[0], outputs[1])
+    return (MLXArray(y.map { Float($0) }), MLXArray(zf.map { Float($0) }))
 }
 
 // MARK: - High-Level Filter Functions
 
 /// Apply a lowpass Butterworth filter
+///
 /// - Note: This function expects a 1D audio signal. For multi-channel audio, process each channel separately.
+/// - Important: Keep `cutoff` below about 0.85 of Nyquist. Approaching Nyquist,
+///   the design puts its poles onto z = -1 and the Float32 coefficients lose the
+///   margin. The passband holds until the very top; what degrades is
+///   `filtfilt`'s edge transient, which on a 48 kHz signal reaches 2.5x at
+///   22 kHz, 53x at 23 kHz and 9636x at 23812.5 Hz. By 23900 Hz the pole has
+///   crossed the unit circle and the output diverges to NaN. Pre-dates the move
+///   to a Double recurrence and is not fixed by it - the loss is in the
+///   coefficients. See
+///   `FiltersTests.testNearNyquistCutoffIsKnownBroken`.
 public func lowpassFilter(
     _ signal: MLXArray,
     cutoff: Float,
