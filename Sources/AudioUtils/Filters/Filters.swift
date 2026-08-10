@@ -318,20 +318,40 @@ private func lfilterDouble(
 /// The elimination is tiny - `n-1` is 4 for the order-4 filters every caller
 /// here designs - so it is written out rather than pulled from a solver.
 private func lfilterZiDouble(_ b: [Double], _ a: [Double]) -> [Double] {
-    // TEMPORARY: the old fabricated approximation, to isolate its parity cost.
     let n = max(b.count, a.count)
     guard n > 1 else { return [] }
     let a0 = a[0]
-    let aNorm = a.map { $0 / a0 }
-    let bNorm = b.map { $0 / a0 }
-    var zi = [Double](repeating: 0, count: n - 1)
-    let sumA = aNorm.reduce(0, +)
-    let sumB = bNorm.reduce(0, +)
-    if abs(sumA) > 1e-6 {
-        let dcGain = sumB / sumA
-        for i in 0..<(n - 1) {
-            zi[i] = dcGain * (Double(n - 1 - i) / Double(n - 1)) * bNorm[0]
+    guard a0 != 0 else { return [Double](repeating: 0, count: n - 1) }
+    let aN = a.map { $0 / a0 }
+    let bN = b.map { $0 / a0 }
+    let size = n - 1
+
+    var m = [[Double]](repeating: [Double](repeating: 0, count: size), count: size)
+    for i in 0..<size {
+        m[i][0] = aN[i + 1]
+        if i == 0 { m[i][0] += 1 } else { m[i][i] += 1 }
+        if i + 1 < size { m[i][i + 1] -= 1 }
+    }
+    var rhs = [Double](repeating: 0, count: size)
+    for i in 0..<size { rhs[i] = bN[i + 1] - aN[i + 1] * bN[0] }
+
+    for col in 0..<size {
+        var pivot = col
+        for row in (col + 1)..<size where abs(m[row][col]) > abs(m[pivot][col]) { pivot = row }
+        guard abs(m[pivot][col]) > 0 else { return [Double](repeating: 0, count: size) }
+        if pivot != col { m.swapAt(pivot, col); rhs.swapAt(pivot, col) }
+        for row in (col + 1)..<size {
+            let factor = m[row][col] / m[col][col]
+            guard factor != 0 else { continue }
+            for k in col..<size { m[row][k] -= factor * m[col][k] }
+            rhs[row] -= factor * rhs[col]
         }
+    }
+    var zi = [Double](repeating: 0, count: size)
+    for row in stride(from: size - 1, through: 0, by: -1) {
+        var sum = rhs[row]
+        for k in (row + 1)..<size { sum -= m[row][k] * zi[k] }
+        zi[row] = sum / m[row][row]
     }
     return zi
 }

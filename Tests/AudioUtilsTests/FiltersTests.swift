@@ -56,15 +56,19 @@ final class FiltersTests: XCTestCase {
 
         let n = max(b.count, a.count)
 
-        // Deliberately the same fabricated zi the implementation uses, not the
-        // true steady state. This test is about whether the recurrence carries
-        // its precision; which zi is correct is a separate question, recorded in
-        // testNearNyquistStartupTransientIsKnown.
+        // The steady state for a step, derived by running the filter to
+        // convergence rather than by the linear solve the implementation uses.
+        // Same quantity, reached a different way, so this stays independent.
         var zi = [Double](repeating: 0, count: n - 1)
-        let sumA = a.reduce(0, +), sumB = b.reduce(0, +)
-        if abs(sumA) > 1e-6 {
-            let dcGain = sumB / sumA
-            for i in 0..<(n - 1) { zi[i] = dcGain * (Double(n - 1 - i) / Double(n - 1)) * b[0] }
+        do {
+            var z = [Double](repeating: 0, count: n - 1)
+            for _ in 0..<60000 {
+                let xv = 1.0
+                let yv = b[0] * xv + z[0]
+                for j in 0..<(n - 2) { z[j] = b[j + 1] * xv + z[j + 1] - a[j + 1] * yv }
+                z[n - 2] = b[n - 1] * xv - a[n - 1] * yv
+            }
+            zi = z
         }
 
         func pass(_ input: [Double]) -> [Double] {
@@ -240,43 +244,46 @@ final class FiltersTests: XCTestCase {
         }
     }
 
-    /// What the design fix does *not* fix: the startup transient near Nyquist.
+    /// `filtfilt` must start in steady state, so it contributes no transient of
+    /// its own.
     ///
-    /// `lfilterZiDouble` is not scipy's `lfilter_zi`. It is a fabricated
-    /// approximation - DC gain spread linearly across the state - carried over
-    /// from the MLX Python reference, whose own comment said "this approximation
-    /// works well". It does for well-damped filters, where the mismatch decays in
-    /// a few samples. It does not when the poles sit near the unit circle: the
-    /// filter starts far from steady state and rings. Measured on a unit tone at
-    /// 48 kHz, peak excursion at the edges: 2.5x at 22 kHz, 53x at 23 kHz, 415x
-    /// at 23.5 kHz, 7824x at 23812.5 Hz, 51513x at 23900 Hz. The passband and the
-    /// stability are fine throughout - this is the edges only.
-    ///
-    /// Solving `(I - A^T) zi = B` properly removes all of it, and was measured to
-    /// do so. It is not applied because it changes the output at every cutoff,
-    /// not just these, and moves SR parity against the MLX Python reference from
-    /// 108.4 dB to 96.4 dB - the reference carries the same approximation, so
-    /// correcting it here is a deliberate divergence rather than a fix that both
-    /// sides share. That is a decision about which reference to honour, not a
-    /// numerical question, so this records the state instead of choosing.
-    ///
-    /// Not reachable through `bandwidthSub`: it passes through untouched once the
-    /// detected edge is within 100 Hz of Nyquist, and its input is band-limited
-    /// well below that anyway.
-    func testNearNyquistStartupTransientIsKnown() throws {
-        let out = try lowpassFilter(MLXArray(tone(1000)), cutoff: 23812.5, fs: fs)
-            .asArray(Float.self)
-        XCTAssertEqual(settledPeak(out), 1.0, accuracy: 0.05, "passband should be intact")
-
-        let margin = 4800
-        var edge: Float = 0
-        for (i, v) in out.enumerated() where i < margin || i >= out.count - margin {
-            if v.isFinite { edge = max(edge, abs(v)) }
+    /// `lfilterZiDouble` solves `(I - A^T) zi = B`, which is what
+    /// `scipy.signal.lfilter_zi` does and what the original
+    /// `mossformer2_sr_orig/bandwidth_sub.py` gets by calling
+    /// `scipy.signal.filtfilt`. What was here before - inherited from the MLX
+    /// Python port - was `dcGain * weight * b[0]`, and the `b[0]` factor
+    /// annihilates it: for a 187.5 Hz lowpass at 48 kHz scipy returns
+    /// [1.0, -2.936, 2.874, -0.938] and the port returns exactly [0, 0, 0, 0].
+    /// That is not a cheaper estimate of the steady state, it is no initial
+    /// conditions at all, and it left a transient peaking at 7824x on a unit tone
+    /// at 23812.5 Hz and at 0.64 - almost the signal's own amplitude - for 8 ms
+    /// at each end of bass-heavy material.
+    func testFiltfiltStartsInSteadyState() throws {
+        // A constant input is the definition: a filter already in steady state
+        // for that value passes it through untouched, edges included.
+        for cutoff in [187.5 as Float, 375, 3750, 23000] {
+            let dc = [Float](repeating: 0.25, count: 48000)
+            let out = try lowpassFilter(MLXArray(dc), cutoff: cutoff, fs: fs).asArray(Float.self)
+            for i in stride(from: 0, to: out.count, by: 733) {
+                XCTAssertEqual(
+                    out[i], 0.25, accuracy: 1e-3,
+                    "transient at sample \(i), cutoff \(cutoff) Hz"
+                )
+            }
         }
-        XCTAssertGreaterThan(
-            edge, 100,
-            "if this no longer rings, lfilterZiDouble was corrected - delete this test"
-        )
+    }
+
+    /// And no ringing at the edges near Nyquist, which is where the missing
+    /// initial conditions showed up worst.
+    func testNoEdgeTransientNearNyquist() throws {
+        for cutoff in [22000 as Float, 23000, 23500, 23812.5, 23900] {
+            let out = try lowpassFilter(MLXArray(tone(1000)), cutoff: cutoff, fs: fs)
+                .asArray(Float.self)
+            XCTAssertLessThan(
+                out.map { abs($0) }.max() ?? 0, 1.2,
+                "edge transient at \(cutoff) Hz"
+            )
+        }
     }
 
     /// The design itself, against the exact bilinear-transformed Butterworth
