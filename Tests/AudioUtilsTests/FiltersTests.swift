@@ -350,6 +350,31 @@ final class FiltersTests: XCTestCase {
         }
     }
 
+    /// Orders other than 4, which take the general branch of the recurrence
+    /// rather than the unrolled one, and a different pole count in the design.
+    /// Every caller in this package designs order 4, so nothing else covered
+    /// these.
+    func testOtherFilterOrders() throws {
+        for order in [1, 2, 3, 5, 6, 8] {
+            let passed = try lowpassFilter(MLXArray(tone(500)), cutoff: 4000, fs: fs, order: order)
+                .asArray(Float.self)
+            XCTAssertFalse(passed.contains { !$0.isFinite }, "lowpass order \(order) non-finite")
+            // Order 1 rolls off slowly enough to lose 0.15 dB at 500 Hz.
+            XCTAssertEqual(
+                settledPeak(passed), 1.0, accuracy: order == 1 ? 0.02 : 0.001,
+                "lowpass order \(order) passband"
+            )
+
+            let rejected = try highpassFilter(MLXArray(tone(500)), cutoff: 4000, fs: fs, order: order)
+                .asArray(Float.self)
+            XCTAssertFalse(rejected.contains { !$0.isFinite }, "highpass order \(order) non-finite")
+            XCTAssertLessThan(
+                settledPeak(rejected), order == 1 ? 0.05 : 0.01,
+                "highpass order \(order) should reject 500 Hz"
+            )
+        }
+    }
+
     func testShortSignalThrows() throws {
         let (b, a) = try coefficients(cutoff: 4000, type: "low")
         XCTAssertThrowsError(try filtfilt(b, a, MLXArray([Float](repeating: 0, count: 1))))
