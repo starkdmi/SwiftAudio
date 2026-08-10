@@ -235,25 +235,40 @@ public func melSpectrogram(
     center: Bool = false
 ) throws -> MLXArray {
 
-    // Create cache keys
-    let deviceKey = "mlx"
-    let fmaxKey = "\(fmax)_\(deviceKey)"
+    // Every argument the cached value depends on has to be in its key. These were
+    // keyed by fmax alone, and the window by nothing at all, so two models that
+    // agreed on fmax and differed anywhere else shared one basis and one window:
+    // Chatterbox's S3Gen (24 kHz, 1920-point) and MossFormer2 SR (48 kHz,
+    // 1024-point) both pass fmax 8000, and whichever ran second got the other's
+    // window and crashed inside MLX on a shape it could not broadcast. Two callers
+    // agreeing on window size but differing in rate or mel count would not have
+    // crashed at all - they would have returned a spectrogram off the wrong basis.
+    let melKey = "\(samplingRate)_\(nFFT)_\(numMels)_\(fmin)_\(fmax)"
+    let windowKey = "hann_periodic_\(winSize)"
 
-    // Create mel basis if not cached
-    if melBasisCache.get(fmaxKey) == nil {
-        let mel = try createMelFilterBank(
+    let melBasis: MLXArray
+    if let cached = melBasisCache.get(melKey) {
+        melBasis = cached
+    } else {
+        melBasis = try createMelFilterBank(
             sr: samplingRate,
             nFFT: nFFT,
             nMels: numMels,
             fmin: fmin,
             fmax: fmax
         )
-        melBasisCache.set(fmaxKey, value: mel)
-        hannWindowCache.set(deviceKey, value: hannWindow(winSize, periodic: true))
+        melBasisCache.set(melKey, value: melBasis)
     }
 
-    let melBasis = melBasisCache.get(fmaxKey)!
-    let window = hannWindowCache.get(deviceKey)!
+    // Cached independently of the basis. Sharing one `if` made the window's
+    // lifetime depend on a mel-basis miss, which is how a stale window survived.
+    let window: MLXArray
+    if let cached = hannWindowCache.get(windowKey) {
+        window = cached
+    } else {
+        window = hannWindow(winSize, periodic: true)
+        hannWindowCache.set(windowKey, value: window)
+    }
 
     // Pad signal - torch implementation always pads regardless of center
     var paddedY = y.expandedDimensions(axis: 1)
