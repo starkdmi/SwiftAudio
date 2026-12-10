@@ -74,6 +74,16 @@ final class AudioLoaderTests: XCTestCase {
         (0..<count).map { Float($0 % period) * scale - 0.25 }
     }
 
+    private func tone(_ frequency: Double, sampleRate: Int, count: Int, amplitude: Double = 0.5) -> [Float] {
+        (0..<count).map {
+            Float(amplitude * sin(2 * Double.pi * frequency * Double($0) / Double(sampleRate)))
+        }
+    }
+
+    private func rootMeanSquare(_ samples: ArraySlice<Float>) -> Double {
+        (samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count)).squareRoot()
+    }
+
     // MARK: - Mono
 
     /// `loadMonoBuffer` returns the file's frames, all of them, for every length.
@@ -160,5 +170,58 @@ final class AudioLoaderTests: XCTestCase {
         XCTAssertEqual(try loader().loadBuffer(from: rightOnly).samples, half)
         let leftOnly = try writeWAV([signal, silence], sampleRate: 16000)
         XCTAssertEqual(try loader().loadBuffer(from: leftOnly).samples, half)
+    }
+
+    // MARK: - Sample rate conversion through AVAudioConverter
+
+    /// The end of the output is the end of the file.
+    ///
+    /// The converter asks for more input when it reaches the end of what it was given,
+    /// because its filter looks ahead. The loader used to answer every request with the
+    /// whole file again, so the look-ahead at the end of the file was the start of the
+    /// file, and whatever the file opened with leaked into its last samples: 0.9 held
+    /// for 5 ms and then silence came back with a tail that reached 0.3.
+    func testConverterDoesNotReadTheFileAgainAtItsEnd() throws {
+        var samples = [Float](repeating: 0, count: 48000)
+        for index in 0..<240 { samples[index] = 0.9 }
+        let url = try writeWAV([samples], sampleRate: 48000)
+
+        let settings: [(String, AVAudioQuality)] = [
+            (AVSampleRateConverterAlgorithm_Normal, .high),
+            (AVSampleRateConverterAlgorithm_Mastering, .max),
+        ]
+        for (algorithm, quality) in settings {
+            let loaded = try loader(
+                targetSampleRate: 16000,
+                resamplingMethod: .avAudioConverter(algorithm: algorithm, quality: quality)
+            ).loadBuffer(from: url)
+
+            XCTAssertEqual(loaded.sampleRate, 16000)
+            XCTAssertEqual(loaded.samples.count, 16000)
+            let tail = loaded.samples.suffix(64).map { abs($0) }.max() ?? 1
+            XCTAssertLessThan(tail, 1e-6, "\(algorithm): the tail carries the start of the file")
+            // The 5 ms that were there are still where they were.
+            XCTAssertEqual(rootMeanSquare(loaded.samples[20..<60]), 0.9, accuracy: 0.05, algorithm)
+            XCTAssertLessThan(loaded.samples[400...].map { abs($0) }.max() ?? 1, 1e-3, algorithm)
+        }
+    }
+
+    /// A signal that runs to the last frame is converted to the last frame: the
+    /// converter is drained, not cut off where its first pass stopped.
+    func testConverterKeepsTheEndOfTheSignal() throws {
+        let samples = tone(440, sampleRate: 48000, count: 48005)
+        let url = try writeWAV([samples], sampleRate: 48000)
+
+        let loaded = try loader(
+            targetSampleRate: 16000,
+            resamplingMethod: .avAudioConverter(
+                algorithm: AVSampleRateConverterAlgorithm_Mastering, quality: .max)
+        ).loadBuffer(from: url)
+
+        // 48,005 frames is two thirds of a frame over 16,001, and lengths round up.
+        XCTAssertEqual(loaded.samples.count, 16002)
+        let level = 0.5 / 2.0.squareRoot()
+        XCTAssertEqual(rootMeanSquare(loaded.samples[8000..<12000]), level, accuracy: 0.001)
+        XCTAssertEqual(rootMeanSquare(loaded.samples.suffix(400).dropLast(40)), level, accuracy: 0.01)
     }
 }

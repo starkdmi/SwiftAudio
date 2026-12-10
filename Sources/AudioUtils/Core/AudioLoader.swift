@@ -339,86 +339,13 @@ public class AudioLoader {
             
         case .avAudioConverter(let algorithm, let quality):
             guard fromRate != toRate else { return samples }
-            
-            let inputFormat: AVAudioFormat
-            let outputFormat: AVAudioFormat
-
-            guard let format = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: fromRate,
-                channels: 1,
-                interleaved: false
-            ) else {
-                throw AudioLoaderError.formatCreationFailed
-            }
-            inputFormat = format
-
-            guard let format = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: toRate,
-                channels: 1,
-                interleaved: false
-            ) else {
-                throw AudioLoaderError.formatCreationFailed
-            }
-            outputFormat = format
-            
-            // Create converter
-            guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-                throw AudioLoaderError.converterCreationFailed
-            }
-            
-            // Set algorithm and quality
-            converter.sampleRateConverterAlgorithm = algorithm
-            converter.sampleRateConverterQuality = quality.rawValue
-            
-            // Create buffers
-            let inputFrameCount = AVAudioFrameCount(samples.count)
-            guard let inputBuffer = AVAudioPCMBuffer(
-                pcmFormat: inputFormat,
-                frameCapacity: inputFrameCount
-            ) else {
-                throw AudioLoaderError.bufferCreationFailed
-            }
-            
-            inputBuffer.frameLength = inputFrameCount
-
-            guard let inputChannelData = inputBuffer.floatChannelData else {
-                throw AudioLoaderError.channelDataAccessFailed
-            }
-            memcpy(inputChannelData[0], samples, samples.count * MemoryLayout<Float>.size)
-            
-            // Round up — a truncating conversion leaves the buffer one frame short
-            let outputFrameCount = AVAudioFrameCount(ceil(Double(samples.count) * toRate / fromRate))
-            guard let outputBuffer = AVAudioPCMBuffer(
-                pcmFormat: outputFormat,
-                frameCapacity: outputFrameCount
-            ) else {
-                throw AudioLoaderError.bufferCreationFailed
-            }
-            
-            // Convert
-            var error: NSError?
-            let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-                outStatus.pointee = .haveData
-                return inputBuffer
-            }
-            
-            converter.convert(to: outputBuffer, error: &error, withInputFrom: inputBlock)
-            
-            if let error = error {
-                throw AudioLoaderError.resamplingFailed(error.localizedDescription)
-            }
-
-            guard let outputChannelData = outputBuffer.floatChannelData else {
-                throw AudioLoaderError.channelDataAccessFailed
-            }
-
-            let outputData = outputChannelData[0]
-            return Array(UnsafeBufferPointer(
-                start: outputData,
-                count: Int(outputBuffer.frameLength)
-            ))
+            return try resampleWithAVAudioConverter(
+                samples: samples,
+                fromRate: fromRate,
+                toRate: toRate,
+                algorithm: algorithm,
+                quality: quality
+            )
             
         case .cubic:
             guard fromRate != toRate else { return samples }
@@ -452,7 +379,14 @@ public class AudioLoader {
         }
     }
     
-    // Helper method for AVAudioConverter with specific settings
+    /// Sample rate conversion through `AVAudioConverter`.
+    ///
+    /// The converter's filter looks ahead, so at the end of its input it asks for
+    /// more. It has to be told there is none: handed the same buffer again, it reads
+    /// the start of the file as what follows the end, and the first few milliseconds
+    /// of the file leak into the last ones. `resampleAVAudioConverter` supplies the
+    /// samples once, signals the end of the stream and pulls until the converter has
+    /// given up everything it was holding.
     private func resampleWithAVAudioConverter(
         samples: [Float],
         fromRate: Double,
@@ -460,85 +394,26 @@ public class AudioLoader {
         algorithm: String,
         quality: AVAudioQuality
     ) throws -> [Float] {
-        let inputFormat: AVAudioFormat
-        let outputFormat: AVAudioFormat
-
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: fromRate,
-            channels: 1,
-            interleaved: false
-        ) else {
+        // Round up, as this always has: one frame for every output instant inside the
+        // file. The converter yields the nearest whole number of frames, so when that
+        // is one fewer, the last frame is silence.
+        let outputFrameCount = Int(ceil(Double(samples.count) * toRate / fromRate))
+        do {
+            return try resampleAVAudioConverter(
+                samples,
+                fromRate: Float(fromRate),
+                toRate: Float(toRate),
+                algorithm: algorithm,
+                quality: quality,
+                expectedLength: outputFrameCount
+            )
+        } catch ResamplingError.invalidFormat {
             throw AudioLoaderError.formatCreationFailed
+        } catch {
+            throw AudioLoaderError.resamplingFailed(
+                "sample rate conversion from \(fromRate) Hz to \(toRate) Hz failed"
+            )
         }
-        inputFormat = format
-
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: toRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw AudioLoaderError.formatCreationFailed
-        }
-        outputFormat = format
-        
-        // Create converter
-        guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw AudioLoaderError.converterCreationFailed
-        }
-        
-        // Set algorithm and quality
-        converter.sampleRateConverterAlgorithm = algorithm
-        converter.sampleRateConverterQuality = quality.rawValue
-        
-        // Create buffers
-        let inputFrameCount = AVAudioFrameCount(samples.count)
-        guard let inputBuffer = AVAudioPCMBuffer(
-            pcmFormat: inputFormat,
-            frameCapacity: inputFrameCount
-        ) else {
-            throw AudioLoaderError.bufferCreationFailed
-        }
-        
-        inputBuffer.frameLength = inputFrameCount
-
-        guard let inputChannelData = inputBuffer.floatChannelData else {
-            throw AudioLoaderError.channelDataAccessFailed
-        }
-        memcpy(inputChannelData[0], samples, samples.count * MemoryLayout<Float>.size)
-        
-        // Round up — a truncating conversion leaves the buffer one frame short
-        let outputFrameCount = AVAudioFrameCount(ceil(Double(samples.count) * toRate / fromRate))
-        guard let outputBuffer = AVAudioPCMBuffer(
-            pcmFormat: outputFormat,
-            frameCapacity: outputFrameCount
-        ) else {
-            throw AudioLoaderError.bufferCreationFailed
-        }
-        
-        // Convert
-        var error: NSError?
-        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-            outStatus.pointee = .haveData
-            return inputBuffer
-        }
-        
-        converter.convert(to: outputBuffer, error: &error, withInputFrom: inputBlock)
-        
-        if let error = error {
-            throw AudioLoaderError.resamplingFailed(error.localizedDescription)
-        }
-
-        guard let outputChannelData = outputBuffer.floatChannelData else {
-            throw AudioLoaderError.channelDataAccessFailed
-        }
-
-        let outputData = outputChannelData[0]
-        return Array(UnsafeBufferPointer(
-            start: outputData,
-            count: Int(outputBuffer.frameLength)
-        ))
     }
     
     private func normalize(_ samples: [Float]) -> [Float] {
