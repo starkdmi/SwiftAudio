@@ -41,6 +41,27 @@ let saver = AudioSaver(config: .init(sampleRate: 16000))
 try saver.save(audio, to: "output.wav")
 ```
 
+### Matching a Reference Resampler
+
+A model's released pipeline resamples with one specific filter. Two correct
+resamplers differ from each other mostly in the top tenth of the band, and a model
+fed by another one than its own does not get the input it was trained and tested on.
+These reproduce the common ones:
+
+```swift
+// torchaudio.transforms.Resample(24000, 16000) with its defaults
+let likeTorchaudio = resampleTorchaudio(audio, fromRate: 24000, toRate: 16000)
+
+// ffmpeg -ar 16000, then the 16-bit rounding of a pipeline that reads s16le
+let likeFFmpeg = roundedToInt16Scale(resampleFFmpeg(audio, fromRate: 44100, toRate: 16000))
+
+// A Kaiser-windowed sinc by design: .kaiserBest (resampy), .scipyDefault,
+// .mlxAudio, or .soxrHQSpecification, which approximates librosa's default
+let likeLibrosa = resamplePolyphase(
+    audio, fromRate: 48000, toRate: 16000, design: .soxrHQSpecification
+)
+```
+
 ### STFT and ISTFT
 
 ```swift
