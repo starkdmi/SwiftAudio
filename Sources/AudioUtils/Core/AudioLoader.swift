@@ -252,30 +252,12 @@ public class AudioLoader {
         return try loadBuffer(from: URL(fileURLWithPath: path))
     }
     
-    /// Load mono audio as AudioData
+    /// Load mono audio as AudioData.
+    ///
+    /// The same as `loadBuffer(from:)`, which already returns one channel
+    /// whatever the file holds; this remains for call sites that name what they expect.
     public func loadMonoBuffer(from url: URL) throws -> AudioData {
-        let buffer = try loadBuffer(from: url)
-        
-        // Already mono (most common case)
-        if buffer.samples.count == Int(buffer.duration * Double(buffer.sampleRate)) {
-            return buffer
-        }
-        
-        // Convert stereo to mono by averaging channels
-        // Assuming interleaved stereo
-        var monoSamples: [Float] = []
-        monoSamples.reserveCapacity(buffer.samples.count / 2)
-        
-        for i in stride(from: 0, to: buffer.samples.count - 1, by: 2) {
-            let mono = (buffer.samples[i] + buffer.samples[i + 1]) / 2.0
-            monoSamples.append(mono)
-        }
-        
-        return AudioData(
-            samples: monoSamples,
-            sampleRate: buffer.sampleRate,
-            duration: buffer.duration
-        )
+        try loadBuffer(from: url)
     }
     
     /// Get audio file information without loading the full audio
