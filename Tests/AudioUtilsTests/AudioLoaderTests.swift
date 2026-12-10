@@ -114,4 +114,51 @@ final class AudioLoaderTests: XCTestCase {
         XCTAssertEqual(try loader().loadMonoBuffer(from: url).samples, samples)
         XCTAssertEqual(try loader().loadBuffer(from: url).samples, samples)
     }
+
+    // MARK: - Stereo
+
+    /// A stereo file is mixed down: each frame is the mean of its channels.
+    ///
+    /// The loader used to keep channel 0 and drop the other, so anything panned right
+    /// was lost and anything panned left came back at full level. Opposite signals in
+    /// the two channels make the difference unmistakable: their mean is silence.
+    func testStereoChannelsAreAveraged() throws {
+        let count = 4801
+        let left = [Float](repeating: 0.5, count: count)
+        let right = [Float](repeating: -0.5, count: count)
+        let url = try writeWAV([left, right], sampleRate: 48000)
+
+        for loaded in [try loader().loadBuffer(from: url), try loader().loadMonoBuffer(from: url)] {
+            XCTAssertEqual(loaded.sampleRate, 48000)
+            XCTAssertEqual(loaded.samples.count, count)
+            XCTAssertEqual(loaded.samples, [Float](repeating: 0, count: count))
+        }
+    }
+
+    /// The mean, frame by frame, of two channels that have nothing in common.
+    func testStereoMixKeepsBothChannels() throws {
+        let count = 44109
+        let left = ramp(count)
+        let right = ramp(count, period: 7919, scale: -1.0 / 32768)
+        let expected = zip(left, right).map { ($0 + $1) / 2 }
+        let url = try writeWAV([left, right], sampleRate: 44100)
+
+        let loaded = try loader().loadMonoBuffer(from: url)
+        XCTAssertEqual(loaded.samples.count, count)
+        XCTAssertEqual(loaded.samples, expected)
+    }
+
+    /// A channel that carries all of the signal comes back at half its level, as it
+    /// does from any other mixdown; the other channel is no longer ignored.
+    func testSignalInOneChannelOnly() throws {
+        let count = 16002
+        let signal = ramp(count)
+        let silence = [Float](repeating: 0, count: count)
+        let half = signal.map { $0 / 2 }
+
+        let rightOnly = try writeWAV([silence, signal], sampleRate: 16000)
+        XCTAssertEqual(try loader().loadBuffer(from: rightOnly).samples, half)
+        let leftOnly = try writeWAV([signal, silence], sampleRate: 16000)
+        XCTAssertEqual(try loader().loadBuffer(from: leftOnly).samples, half)
+    }
 }

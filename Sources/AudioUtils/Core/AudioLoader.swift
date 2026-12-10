@@ -83,7 +83,10 @@ public class AudioLoader {
     
     // MARK: - Public Methods
     
-    /// Load audio from file URL
+    /// Load audio from file URL.
+    ///
+    /// The result has one channel. A stereo file is mixed down: each frame is the
+    /// mean of its two channels.
     public func load(from url: URL) throws -> MLXArray {
         // Validate file exists
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -155,26 +158,20 @@ public class AudioLoader {
         return try load(from: URL(fileURLWithPath: path))
     }
     
-    /// Load and convert to mono
+    /// Load mono audio.
+    ///
+    /// The same as `load(from:)`, which already returns one channel whatever the file
+    /// holds; this remains for call sites that name what they expect.
     public func loadMono(from url: URL) throws -> MLXArray {
-        let audio = try load(from: url)
-        
-        // Already mono
-        if audio.ndim == 1 {
-            return audio
-        }
-        
-        // Convert stereo to mono by averaging channels
-        if audio.shape[0] == 2 {
-            return MLX.mean(audio, axis: 0)
-        }
-        
-        return audio
+        try load(from: url)
     }
     
     // MARK: - AudioData Support
     
-    /// Load audio as AudioData (Float array with metadata)
+    /// Load audio as AudioData (Float array with metadata).
+    ///
+    /// The result has one channel. A stereo file is mixed down: each frame is the
+    /// mean of its two channels.
     public func loadBuffer(from url: URL) throws -> AudioData {
         // Validate file exists
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -285,8 +282,11 @@ public class AudioLoader {
     
     // MARK: - Private Methods
     
+    /// Every frame of the file as one channel: a mono file's samples as they are, and
+    /// for a file with more channels the mean of each frame's channels.
     private func readSamples(from audioFile: AVAudioFile) throws -> [Float] {
         let frameCount = Int(audioFile.length)
+        let channelCount = Int(audioFile.processingFormat.channelCount)
         
         guard let buffer = AVAudioPCMBuffer(
             pcmFormat: audioFile.processingFormat,
@@ -312,8 +312,21 @@ public class AudioLoader {
                 throw AudioLoaderError.channelDataAccessFailed
             }
 
-            // Use first channel for mono processing
+            let firstFrame = samples.count
             samples.append(contentsOf: UnsafeBufferPointer(start: floatChannelData[0], count: framesRead))
+
+            // The other channels are added and the sum divided by their number.
+            // Keeping only the first would drop whatever is panned away from it.
+            if channelCount > 1 {
+                samples.withUnsafeMutableBufferPointer { mixed in
+                    let mix = mixed.baseAddress! + firstFrame
+                    for channel in 1..<channelCount {
+                        vDSP_vadd(mix, 1, floatChannelData[channel], 1, mix, 1, vDSP_Length(framesRead))
+                    }
+                    var scale = 1 / Float(channelCount)
+                    vDSP_vsmul(mix, 1, &scale, mix, 1, vDSP_Length(framesRead))
+                }
+            }
         }
 
         return samples
