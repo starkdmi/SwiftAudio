@@ -31,11 +31,8 @@ dependencies: [
 ```swift
 import AudioUtils
 
-// Load audio with automatic resampling
-let config = AudioLoader.Configuration(
-    targetSampleRate: 16000,
-    resamplingMethod: .cubic
-)
+// Load audio, resampled to 16 kHz with a band-limited sinc
+let config = AudioLoader.Configuration(targetSampleRate: 16000)
 let loader = AudioLoader(config: config)
 let audio = try loader.load(from: "input.wav")
 

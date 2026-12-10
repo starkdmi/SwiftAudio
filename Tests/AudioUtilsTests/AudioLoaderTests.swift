@@ -84,6 +84,25 @@ final class AudioLoaderTests: XCTestCase {
         (samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count)).squareRoot()
     }
 
+    /// Level of `samples` at `frequency`, in dB relative to a sinusoid of amplitude 1:
+    /// the projection onto that frequency under a Hann window, which keeps the leakage
+    /// of the other components far below what is measured here.
+    private func level(of samples: ArraySlice<Float>, at frequency: Double, sampleRate: Double) -> Double {
+        let count = samples.count
+        var real = 0.0
+        var imaginary = 0.0
+        var windowSum = 0.0
+        for (offset, sample) in samples.enumerated() {
+            let window = 0.5 - 0.5 * cos(2 * Double.pi * Double(offset) / Double(count))
+            let phase = 2 * Double.pi * frequency * Double(offset) / sampleRate
+            real += window * Double(sample) * cos(phase)
+            imaginary -= window * Double(sample) * sin(phase)
+            windowSum += window
+        }
+        let amplitude = 2 * (real * real + imaginary * imaginary).squareRoot() / windowSum
+        return 20 * log10(max(amplitude, 1e-12))
+    }
+
     // MARK: - Mono
 
     /// `loadMonoBuffer` returns the file's frames, all of them, for every length.
@@ -223,5 +242,79 @@ final class AudioLoaderTests: XCTestCase {
         let level = 0.5 / 2.0.squareRoot()
         XCTAssertEqual(rootMeanSquare(loaded.samples[8000..<12000]), level, accuracy: 0.001)
         XCTAssertEqual(rootMeanSquare(loaded.samples.suffix(400).dropLast(40)), level, accuracy: 0.01)
+    }
+
+    // MARK: - The default method
+
+    /// With no method named, the loader resamples with the band-limited sinc, in both
+    /// directions: the file's samples through `resamplePolyphase`, bit for bit.
+    func testDefaultMethodIsTheBandLimitedSinc() throws {
+        for (from, to) in [(48000, 16000), (44100, 16000), (22050, 16000), (16000, 48000), (16000, 44100)] {
+            let samples = zip(tone(440, sampleRate: from, count: from + 7),
+                              tone(0.31 * Double(from), sampleRate: from, count: from + 7)).map { $0 + $1 }
+            let url = try writeWAV([samples], sampleRate: from)
+
+            let loaded = try AudioLoader(config: .init(
+                targetSampleRate: Double(to), normalizationMode: .none)).loadBuffer(from: url)
+            XCTAssertEqual(loaded.sampleRate, to)
+            XCTAssertEqual(loaded.samples, resamplePolyphase(samples, fromRate: from, toRate: to), "\(from) -> \(to)")
+        }
+    }
+
+    /// Going down, what the new rate cannot hold is removed and the rest is left alone.
+    ///
+    /// 10 kHz does not exist at 16 kHz; unfiltered it comes back as 6 kHz. The default
+    /// used to be `AVAudioConverter`'s Normal algorithm, which is 1.4 dB down at 6.4 kHz
+    /// and 6 dB down at 7.2 kHz, inside the band it is supposed to keep.
+    func testDefaultMethodGoingDown() throws {
+        let count = 96_000
+        let mixture = [1000.0, 6400.0, 10_000.0].map { tone($0, sampleRate: 48000, count: count, amplitude: 0.25) }
+        let samples = (0..<count).map { mixture[0][$0] + mixture[1][$0] + mixture[2][$0] }
+        let url = try writeWAV([samples], sampleRate: 48000)
+
+        let loaded = try loader(targetSampleRate: 16000, resamplingMethod: .auto).loadBuffer(from: url)
+        XCTAssertEqual(loaded.samples.count, 32_000)
+        let middle = loaded.samples[4000..<28_000]
+        let unchanged = 20 * log10(0.25)
+        XCTAssertEqual(level(of: middle, at: 1000, sampleRate: 16000), unchanged, accuracy: 0.01)
+        XCTAssertEqual(level(of: middle, at: 6400, sampleRate: 16000), unchanged, accuracy: 0.01)
+        XCTAssertLessThan(level(of: middle, at: 6000, sampleRate: 16000), unchanged - 100)
+    }
+
+    /// Going up, the band arrives at the level it had and nothing is added above it.
+    ///
+    /// The default used to be Catmull-Rom interpolation, which has no filter. A 6.4 kHz
+    /// tone taken from 16 to 48 kHz came out 2.9 dB down, with an image at 9.6 kHz only
+    /// 8 dB below it.
+    func testDefaultMethodGoingUp() throws {
+        let samples = tone(6400, sampleRate: 16000, count: 32_000, amplitude: 0.25)
+        let url = try writeWAV([samples], sampleRate: 16000)
+
+        let loaded = try loader(targetSampleRate: 48000, resamplingMethod: .auto).loadBuffer(from: url)
+        XCTAssertEqual(loaded.samples.count, 96_000)
+        let middle = loaded.samples[12_000..<84_000]
+        let unchanged = 20 * log10(0.25)
+        XCTAssertEqual(level(of: middle, at: 6400, sampleRate: 48000), unchanged, accuracy: 0.01)
+        XCTAssertLessThan(level(of: middle, at: 9600, sampleRate: 48000), unchanged - 100)
+    }
+
+    /// A rate that is not a whole number has no rational ratio for the polyphase
+    /// filter, and goes through `AVAudioConverter` at Mastering quality: still
+    /// band-limited, and still ending where the file ends.
+    func testDefaultMethodWithAFractionalRate() throws {
+        let count = 96_000
+        var samples = zip(tone(1000, sampleRate: 48000, count: count, amplitude: 0.25),
+                          tone(10_000, sampleRate: 48000, count: count, amplitude: 0.25)).map { $0 + $1 }
+        for index in (count - 4800)..<count { samples[index] = 0 }
+        let url = try writeWAV([samples], sampleRate: 48000)
+
+        let loaded = try AudioLoader(config: .init(
+            targetSampleRate: 16000.5, normalizationMode: .none)).loadBuffer(from: url)
+        XCTAssertEqual(loaded.samples.count, Int((Double(count) * 16000.5 / 48000).rounded(.up)))
+        let middle = loaded.samples[4000..<26_000]
+        let unchanged = 20 * log10(0.25)
+        XCTAssertEqual(level(of: middle, at: 1000, sampleRate: 16000.5), unchanged, accuracy: 0.01)
+        XCTAssertLessThan(level(of: middle, at: 6000.5, sampleRate: 16000.5), unchanged - 100)
+        XCTAssertLessThan(loaded.samples.suffix(64).map { abs($0) }.max() ?? 1, 1e-6)
     }
 }

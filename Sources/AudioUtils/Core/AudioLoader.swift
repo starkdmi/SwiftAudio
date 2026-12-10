@@ -33,13 +33,27 @@ public class AudioLoader {
         
         public enum ResamplingMethod {
             case none                     // No resample (targetSampleRate ignored)
-            case avAudioConverter(       // Current method with options
+            case avAudioConverter(       // AVAudioConverter with the given settings
                 algorithm: String,
                 quality: AVAudioQuality
             )
-            case cubic                    // Fast, high-quality cubic interpolation
+            /// Catmull-Rom interpolation. It has no filter: going down it folds
+            /// everything above the new Nyquist frequency back into the band at full
+            /// level, and going up it rolls off the top of the band and leaves images
+            /// above it.
+            case cubic
             case linear                   // Fastest, lower quality
-            case auto                     // Default: choose based on use case
+            /// The default: a band-limited sinc in both directions,
+            /// ``resamplePolyphase(_:fromRate:toRate:design:)`` with
+            /// ``ResamplerDesign/kaiserBest``.
+            ///
+            /// Content above the lower of the two Nyquist frequencies is removed,
+            /// whichever way the rate moves, and what is below 0.85 of it passes
+            /// unchanged. Computed on the CPU in `Double`, so the result does not depend
+            /// on the OS release. For a rate that is not a whole number, which has no
+            /// rational ratio to build the filter for, this is `AVAudioConverter` with
+            /// the Mastering algorithm at maximum quality.
+            case auto
         }
         
         public init(
@@ -361,21 +375,18 @@ public class AudioLoader {
             
         case .auto:
             guard fromRate != toRate else { return samples }
-            if toRate > fromRate {  // Upsampling
-                // Use cubic for speed (no aliasing risk)
-                let mlxSamples = MLXArray(samples)
-                let resampled = resampleCubic(mlxSamples, fromRate: Float(fromRate), toRate: Float(toRate))
-                return resampled.asArray(Float.self)
-            } else {  // Downsampling
-                // Use AVAudioConverter for anti-aliasing
-                return try resampleWithAVAudioConverter(
-                    samples: samples,
-                    fromRate: fromRate,
-                    toRate: toRate,
-                    algorithm: AVSampleRateConverterAlgorithm_Normal,
-                    quality: .high
-                )
+            // A band-limited sinc in both directions. Rates that are whole numbers
+            // have a rational ratio, which is what the polyphase filter is built for.
+            if let from = Int(exactly: fromRate), let to = Int(exactly: toRate) {
+                return resamplePolyphase(samples, fromRate: from, toRate: to)
             }
+            return try resampleWithAVAudioConverter(
+                samples: samples,
+                fromRate: fromRate,
+                toRate: toRate,
+                algorithm: AVSampleRateConverterAlgorithm_Mastering,
+                quality: .max
+            )
         }
     }
     
