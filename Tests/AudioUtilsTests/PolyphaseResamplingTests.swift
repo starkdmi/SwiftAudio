@@ -17,13 +17,17 @@ import XCTest
 ///   - ``PolyphaseKernel/scalarReference`` sums in scipy's order and must reproduce
 ///     stored checksums *bit-for-bit*. Those checksums were taken from a plain
 ///     `[Double]` port of scipy, so anything that shifts the numerics fails here.
-///   - ``PolyphaseKernel/vectorized`` splits the accumulation four ways, which
-///     reassociates, and is held to one Float ulp. Across the sweep below the two
-///     agree on every sample exactly: reassociating a `Double` accumulator moves the
-///     result ~1e-16 relative and the result is rounded to Float32 whose quantum is
-///     ~6e-8, so a differing sample would need the `Double` value to sit within
+///   - ``PolyphaseKernel/vectorized`` splits the accumulation four ways and
+///     ``PolyphaseKernel/accelerate`` leaves it to vDSP. Both reassociate, and both
+///     are held to one Float ulp. Across the sweep below each agrees with the
+///     reference on every sample exactly: reassociating a `Double` accumulator moves
+///     the result ~1e-16 relative and the result is rounded to Float32 whose quantum
+///     is ~6e-8, so a differing sample would need the `Double` value to sit within
 ///     1e-16 of a Float32 rounding tie. The bound is one ulp because that is what is
 ///     *guaranteed*.
+///
+/// Which of the two an entry point uses depends on how the module was compiled, so
+/// both are named explicitly here and both are checked in either build.
 ///
 /// These run on `[Float]` and Accelerate only - no MLX operation is evaluated, so
 /// they need no Metal device and no metallib.
@@ -102,15 +106,15 @@ final class PolyphaseResamplingTests: XCTestCase {
         }
     }
 
-    // MARK: - Vectorized against scalar
+    // MARK: - Vectorized and Accelerate against scalar
 
     /// Both rate directions, integer and coprime ratios, and lengths on either side
-    /// of one filter span.
+    /// of one filter span, through each of the two fast kernels.
     ///
     /// Lengths vary *within* a rate pair on purpose: `nPostPad` depends on the input
     /// length while the cached taps do not, so a cache wrongly holding anything
     /// length-dependent shows up as a second call disagreeing with the first.
-    func testVectorizedMatchesScalarWithinOneULP() {
+    func testFastKernelsMatchScalarWithinOneULP() {
         let ratePairs = [
             (24000, 16000), (48000, 16000), (22050, 16000), (44100, 16000),
             (16000, 24000), (44100, 48000), (48000, 24000), (8000, 16000)
@@ -131,27 +135,52 @@ final class PolyphaseResamplingTests: XCTestCase {
                     let reference = resamplePolyphase(
                         x, up: up, down: down, design: design, kernel: .scalarReference
                     )
-                    let vectorized = resamplePolyphase(
-                        x, up: up, down: down, design: design, kernel: .vectorized
-                    )
+                    let kernels: [(String, PolyphaseKernel)] = [
+                        ("vectorized", .vectorized), ("accelerate", .accelerate)
+                    ]
+                    for (kernelName, kernel) in kernels {
+                        let fast = resamplePolyphase(
+                            x, up: up, down: down, design: design, kernel: kernel
+                        )
+                        let label = "\(kernelName) \(name) \(fromRate)->\(toRate) n=\(n)"
 
-                    XCTAssertEqual(vectorized.count, reference.count,
-                                   "\(name) \(fromRate)->\(toRate) n=\(n) length")
-                    guard vectorized.count == reference.count else { continue }
+                        XCTAssertEqual(fast.count, reference.count, "\(label) length")
+                        guard fast.count == reference.count else { continue }
 
-                    for i in 0..<reference.count {
-                        let tolerance = max(reference[i].ulp, vectorized[i].ulp)
-                        let delta = abs(vectorized[i] - reference[i])
-                        if delta > tolerance {
-                            XCTFail("\(name) \(fromRate)->\(toRate) n=\(n) sample \(i): "
-                                    + "\(vectorized[i]) vs \(reference[i]), delta \(delta) "
-                                    + "exceeds one ulp \(tolerance)")
-                            return
+                        for i in 0..<reference.count {
+                            let tolerance = max(reference[i].ulp, fast[i].ulp)
+                            let delta = abs(fast[i] - reference[i])
+                            if delta > tolerance {
+                                XCTFail("\(label) sample \(i): \(fast[i]) vs \(reference[i]), "
+                                        + "delta \(delta) exceeds one ulp \(tolerance)")
+                                return
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    // MARK: - Which kernel a caller gets
+
+    /// A debug build gets vDSP and an optimised one the hand-written kernel.
+    ///
+    /// Whether this module was compiled with optimisation is found here without the
+    /// `DEBUG` condition the library switches on: `assert` evaluates its argument only
+    /// in an unoptimised build. If a build system stopped defining `DEBUG` for debug
+    /// builds, the library would quietly fall back to the slow kernel there, and this
+    /// is what would say so.
+    func testPreferredKernelFollowsTheBuild() {
+        var unoptimised = false
+        assert({ unoptimised = true; return true }())
+        XCTAssertEqual(PolyphaseKernel.preferred, unoptimised ? .accelerate : .vectorized)
+
+        // And it is what a caller who names no kernel gets.
+        let x = signal(count: 3000, sampleRate: 24000)
+        XCTAssertEqual(
+            resamplePolyphase(x, fromRate: 24000, toRate: 16000),
+            resamplePolyphase(x, up: 2, down: 3, kernel: .preferred))
     }
 
     // MARK: - Rate-pair entry point

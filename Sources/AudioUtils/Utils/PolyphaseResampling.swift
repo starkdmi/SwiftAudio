@@ -58,16 +58,45 @@ public struct ResamplerDesign: Sendable, Equatable, Hashable {
 
 /// Which convolution runs in the polyphase inner loop.
 ///
-/// Both compute the same thing. ``scalarReference`` performs the additions in
-/// `scipy.signal.upfirdn`'s own order; ``vectorized`` splits the accumulation four
-/// ways to break the FMA dependency chain, which reassociates. The difference lands
-/// ~1e-16 relative, nine orders below the Float32 quantum the result is rounded to.
+/// All three compute the same thing. ``scalarReference`` performs the additions in
+/// `scipy.signal.upfirdn`'s own order. ``vectorized`` splits the accumulation four
+/// ways to break the FMA dependency chain, and ``accelerate`` hands the dot product to
+/// vDSP; both reassociate. The difference lands ~1e-16 relative, nine orders below the
+/// Float32 quantum the result is rounded to.
 ///
-/// Callers want ``vectorized``. ``scalarReference`` exists so tests can pin one
-/// against the other.
+/// Callers want ``preferred``, which is what every entry point defaults to.
+/// ``scalarReference`` exists so tests can pin the other two against it.
 public enum PolyphaseKernel: Sendable {
+    /// Hand-written SIMD. The fastest of the three in an optimised build, and Swift
+    /// like the rest of this file, so a debug build runs it some ninety times slower.
     case vectorized
+    /// `vDSP_dotprD`. Accelerate is compiled already, so this costs nearly the same
+    /// however the caller's module is built.
+    case accelerate
     case scalarReference
+
+    /// The faster kernel for the way this module was compiled: ``accelerate`` in a
+    /// debug build, ``vectorized`` otherwise.
+    ///
+    /// Thirty seconds of audio from 48 to 16 kHz with ``ResamplerDesign/kaiserBest``,
+    /// on an M1 Pro:
+    ///
+    /// | Build   | ``vectorized`` | ``accelerate`` |
+    /// | ------- | -------------- | -------------- |
+    /// | debug   | 1630 ms        | 94 ms          |
+    /// | release | 18 ms          | 32 ms          |
+    ///
+    /// An app is debugged far more often than it is profiled, and a resampler that
+    /// takes seconds there reads as a hang. The two differ only by the
+    /// reassociation described above: on that conversion of a 440 Hz tone, in the
+    /// samples where the tone crosses zero exactly, and by 5e-18 at most.
+    public static var preferred: PolyphaseKernel {
+        #if DEBUG
+        return .accelerate
+        #else
+        return .vectorized
+        #endif
+    }
 }
 
 // MARK: - Filter cache
@@ -181,7 +210,7 @@ public func resamplePolyphase(
     up: Int,
     down: Int,
     design: ResamplerDesign = .kaiserBest,
-    kernel: PolyphaseKernel = .vectorized
+    kernel: PolyphaseKernel = .preferred
 ) -> [Float] {
     if up == 1 && down == 1 { return samples }
     if samples.isEmpty { return samples }
@@ -336,10 +365,16 @@ private func upfirdnEdge(
         let insideHigh = min(xIdx, lenX - 1)
         if insideHigh >= insideLow {
             let count = insideHigh - insideLow + 1
-            if kernel == .vectorized && count >= 8 {
+            switch count >= 8 ? kernel : .scalarReference {
+            case .vectorized:
                 acc += dotProductSIMD(x + insideLow, bank + hIdx, count)
                 hIdx += count
-            } else {
+            case .accelerate:
+                var inside = 0.0
+                vDSP_dotprD(x + insideLow, 1, bank + hIdx, 1, &inside, vDSP_Length(count))
+                acc += inside
+                hIdx += count
+            case .scalarReference:
                 for idx in insideLow...insideHigh {
                     acc += x[idx] * bank[hIdx]
                     hIdx += 1
@@ -361,11 +396,12 @@ private func upfirdnEdge(
 
 /// Dot product with four independent accumulators.
 ///
-/// Not `vDSP_dotprD`: one output sample is only `hPerPhase` taps - 151 for
-/// 24k -> 16k - and at that length the framework call costs more than the arithmetic
-/// it performs. Measured on 10 s at 24k -> 16k, per-sample `vDSP_dotprD` runs the
-/// conversion in 5.9 ms against 4.1 ms for this. `vDSP_desampD` per phase was no
-/// faster than the scalar loop at all.
+/// Not `vDSP_dotprD`, in an optimised build: one output sample is only `hPerPhase`
+/// taps - 151 for 24k -> 16k - and at that length the framework call costs more than
+/// the arithmetic it performs. Measured on 10 s at 24k -> 16k, per-sample
+/// `vDSP_dotprD` runs the conversion in 5.9 ms against 4.1 ms for this. `vDSP_desampD`
+/// per phase was no faster than the scalar loop at all. Without optimisation the
+/// order reverses by a wide margin, which is what ``PolyphaseKernel/preferred`` is for.
 ///
 /// Four accumulators, because a single one serialises on FMA latency: one add per
 /// ~4 cycles is what pins a plain scalar loop near 1 GMAC/s however the bounds checks
