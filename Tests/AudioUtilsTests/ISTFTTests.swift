@@ -83,6 +83,15 @@ final class ISTFTTests: XCTestCase {
         }
     }
 
+    func testHammingWindowWithLeadingSingletonDimensions() {
+        let signal = noise(4096)
+        let window = createHammingWindow(512)
+        for shape in [[1, 512], [1, 1, 512]] {
+            let output = roundTrip(signal, window: window.reshaped(shape))
+            XCTAssertLessThan(largestDifference(output, signal), 1e-4, "Window shape \(shape)")
+        }
+    }
+
     /// A window is divided by its own sum, whatever window of the same size the
     /// process used before it.
     ///

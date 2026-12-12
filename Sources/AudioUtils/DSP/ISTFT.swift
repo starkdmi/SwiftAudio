@@ -82,7 +82,9 @@ public func istft(
     length: Int? = nil
 ) -> MLXArray {
     let actualWinLength = winLength ?? nFFT
-    let actualWindow = window ?? createHannWindow(actualWinLength, periodic: true)
+    // A single window may have leading singleton axes for broadcasting over
+    // batches and frames. Normalization needs its length along the sample axis.
+    let actualWindow = window?.flattened() ?? createHannWindow(actualWinLength, periodic: true)
 
     // Get windowed time-domain frames
     let stftComplex = real + MLXArray(real: 0, imaginary: 1) * imag
