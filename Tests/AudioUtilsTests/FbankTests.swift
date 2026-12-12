@@ -30,10 +30,14 @@ final class FbankTests: XCTestCase {
         }
     }
 
-    private func features(window: String, dither: Float = 0) -> [[Float]] {
+    /// Features of the noise, eight frames of eight bands. From `silentFrom` on the
+    /// signal is zeros.
+    private func features(window: String, dither: Float = 0, silentFrom: Int = 1600) -> [[Float]] {
         let args = Fbank.Args(
             samplingRate: 16000, winLen: 400, winInc: 160, numMels: 8, winType: window)
-        let output = Fbank.computeFbank(MLXArray(noise(1600)), args: args, dither: dither)
+        var signal = noise(1600)
+        for index in silentFrom..<1600 { signal[index] = 0 }
+        let output = Fbank.computeFbank(MLXArray(signal), args: args, dither: dither)
         XCTAssertEqual(output.shape, [8, 8])
         let flat = output.asArray(Float.self)
         return (0..<8).map { Array(flat[($0 * 8)..<($0 * 8 + 8)]) }
@@ -95,6 +99,22 @@ final class FbankTests: XCTestCase {
         ]
         let difference = largestDifference(features(window: "rectangular"), expected)
         XCTAssertLessThan(difference, 1e-4)
+    }
+
+    /// A band without energy is floored at Kaldi's `FLT_EPSILON` before its logarithm.
+    ///
+    /// Silence has no energy in any band, and torchaudio returns -15.94238 for every
+    /// feature of it. The floor here was 1e-8, and they came out at -18.42068.
+    ///
+    /// The signal is silent throughout because of how MLX takes the FFT of several
+    /// frames: two at a time, so that a silent frame next to a loud one comes back
+    /// with the loud one's rounding error, 2e-7 of its size, where its zeros were.
+    /// Its features are then some way above the floor, and which frames are taken
+    /// together is not this package's to say.
+    func testSilenceIsAtKaldisFloor() {
+        let silent = features(window: "hamming", silentFrom: 0)
+        let expected = [[Float]](repeating: [Float](repeating: -15.94238, count: 8), count: 8)
+        XCTAssertLessThan(largestDifference(silent, expected), 1e-5)
     }
 
     /// The public entry point dithers as Kaldi does by default, with noise of one

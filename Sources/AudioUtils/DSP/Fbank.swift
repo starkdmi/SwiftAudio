@@ -13,8 +13,12 @@ private let kaldiPreemphasisCoefficient: Float = 0.97
 /// Minimum frequency for mel filterbank (Hz)
 private let defaultLowFrequency: Float = 20.0
 
-/// Numerical stability epsilon
-private let numericalStabilityEpsilon: Float = 1e-8
+/// The least a mel energy is taken as before its logarithm.
+///
+/// Kaldi's `FLT_EPSILON`, 1.19e-7, which is also what
+/// `torchaudio.compliance.kaldi.fbank` floors with. A frame of silence has no
+/// energy in any band, and its features are the logarithm of this, -15.94.
+private let kaldiEnergyFloor: Float = .ulpOfOne
 
 /// Mel scale conversion constant (Hz)
 private let melScaleFrequencyBase: Float = 700.0
@@ -250,7 +254,7 @@ public struct Fbank {
         
         // Apply log
         if useLogFbank {
-            melFeatures = MLX.log(MLX.maximum(melFeatures, numericalStabilityEpsilon))
+            melFeatures = MLX.log(MLX.maximum(melFeatures, kaldiEnergyFloor))
         }
         
         return melFeatures
