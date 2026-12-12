@@ -41,6 +41,7 @@ private let millisecondsToSeconds: Float = 0.001
 // MARK: - Errors
 
 public enum FbankError: Error {
+    case invalidDitherShape(expected: [Int], actual: [Int])
     case invalidWindowType(String)
     case invalidWindowLength(Int, minimum: Int)
 }
@@ -146,11 +147,35 @@ public struct Fbank {
 
     /// The features with a stated amount of dither. Without any they are the same on
     /// every call, which is what a comparison with reference values needs.
-    static func computeFbank(
+    public static func computeFbank(
         _ audioIn: MLXArray,
         args: Args,
         dither: Float
     ) -> MLXArray {
+        computeFbank(audioIn, args: args) { frames in
+            guard dither != 0, frames.shape[0] > 0 else { return frames }
+            return frames + MLXRandom.normal(frames.shape) * dither
+        }
+    }
+
+    /// Replay a specific realization of Kaldi dither before DC removal.
+    /// Supply additive samples in signal units, one row per complete frame,
+    /// including independent noise for samples shared by overlapping frames.
+    /// The noise must match the frame matrix exactly. No broadcasting is allowed.
+    public static func computeFbank(
+        _ audioIn: MLXArray, args: Args, ditherSamples: MLXArray
+    ) throws -> MLXArray {
+        try computeFbank(audioIn, args: args) { frames in
+            guard ditherSamples.shape == frames.shape else {
+                throw FbankError.invalidDitherShape(expected: frames.shape, actual: ditherSamples.shape)
+            }
+            return frames + ditherSamples.asType(.float32)
+        }
+    }
+
+    private static func computeFbank(
+        _ audioIn: MLXArray, args: Args, addingDither: (MLXArray) throws -> MLXArray
+    ) rethrows -> MLXArray {
         // Handle input dimensions
         let audio: MLXArray
         if audioIn.ndim == 2 {
@@ -189,19 +214,11 @@ public struct Fbank {
             snipEdges: snipEdges
         )
         
+        var processedFrames = try addingDither(frames)
         if frames.shape[0] == 0 {
             return MLXArray.zeros([0, numMelBins])
         }
-        
-        // Apply dither
-        var processedFrames = frames
-        if dither != 0.0 {
-            // Note: Original implementation doesn't set a fixed seed, using random dither each time
-            // MLXRandom.seed(42) // Uncomment for reproducible results
-            let randGauss = MLXRandom.normal(frames.shape) * dither
-            processedFrames = processedFrames + randGauss
-        }
-        
+
         // Remove DC offset - vectorized
         if removeDCOffset {
             let rowMeans = processedFrames.mean(axis: 1, keepDims: true)

@@ -117,6 +117,21 @@ final class FbankTests: XCTestCase {
         XCTAssertLessThan(largestDifference(silent, expected), 1e-5)
     }
 
+    func testDitherSamplesAreAddedBeforeWindowing() throws {
+        let args = Fbank.Args(winLen: 400, winInc: 160, numMels: 8, winType: "hamming")
+        let signal = MLXArray(noise(560))
+        let draws = MLXArray(noise(800, seed: 17)).reshaped(2, 400)
+        let actual = try Fbank.computeFbank(signal, args: args, ditherSamples: draws)
+        for i in 0..<2 {
+            let start = 160 * i
+            let frame = signal[start..<(start + 400)] + draws[i]
+            let expected = Fbank.computeFbank(frame, args: args, dither: 0)
+            let error = MLX.abs(actual[i] - expected[0]).max().item(Float.self)
+            XCTAssertLessThan(error, 0.0001)
+        }
+        XCTAssertThrowsError(try Fbank.computeFbank(signal, args: args, ditherSamples: draws[0]))
+    }
+
     /// The public entry point dithers as Kaldi does by default, with noise of one
     /// unit. On samples in the 16-bit range that is far below the signal: the features
     /// move, and by little.
