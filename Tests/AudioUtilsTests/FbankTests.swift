@@ -117,6 +117,19 @@ final class FbankTests: XCTestCase {
         XCTAssertLessThan(largestDifference(silent, expected), 1e-5)
     }
 
+    func testDitherReplayWithoutCompleteFrames() throws {
+        let args = Fbank.Args(winLen: 400, winInc: 160, numMels: 8, winType: "hamming")
+        let draws = MLXArray.zeros([0, args.winLen])
+        for count in [0, 1, args.winLen - 1] {
+            let signal = MLXArray.zeros([count])
+            let replay = try Fbank.computeFbank(signal, args: args, ditherSamples: draws)
+            XCTAssertEqual(replay.shape, [0, args.numMels])
+            XCTAssertEqual(replay.shape, Fbank.computeFbank(signal, args: args, dither: 1).shape)
+        }
+        let fullFrame = MLXArray.zeros([args.winLen])
+        XCTAssertThrowsError(try Fbank.computeFbank(fullFrame, args: args, ditherSamples: draws))
+    }
+
     func testDitherSamplesAreAddedBeforeWindowing() throws {
         let args = Fbank.Args(winLen: 400, winInc: 160, numMels: 8, winType: "hamming")
         let signal = MLXArray(noise(560))

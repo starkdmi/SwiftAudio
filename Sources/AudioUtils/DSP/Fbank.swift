@@ -145,15 +145,16 @@ public struct Fbank {
         computeFbank(audioIn, args: args, dither: defaultDitherValue)
     }
 
-    /// The features with a stated amount of dither. Without any they are the same on
-    /// every call, which is what a comparison with reference values needs.
+    /// Set the dither scale explicitly. With dither off, avoid zero-padded
+    /// windows in parity tests. MLX's batched GPU FFT can leak energy from
+    /// a preceding frame into the first entirely silent frame.
     public static func computeFbank(
         _ audioIn: MLXArray,
         args: Args,
         dither: Float
     ) -> MLXArray {
         computeFbank(audioIn, args: args) { frames in
-            guard dither != 0, frames.shape[0] > 0 else { return frames }
+            guard dither != 0 else { return frames }
             return frames + MLXRandom.normal(frames.shape) * dither
         }
     }
@@ -162,6 +163,7 @@ public struct Fbank {
     /// Supply additive samples in signal units, one row per complete frame,
     /// including independent noise for samples shared by overlapping frames.
     /// The noise must match the frame matrix exactly. No broadcasting is allowed.
+    /// With no complete frames the result is empty and no noise is consumed.
     public static func computeFbank(
         _ audioIn: MLXArray, args: Args, ditherSamples: MLXArray
     ) throws -> MLXArray {
@@ -214,10 +216,10 @@ public struct Fbank {
             snipEdges: snipEdges
         )
         
-        var processedFrames = try addingDither(frames)
-        if frames.shape[0] == 0 {
+        guard frames.shape[0] > 0 else {
             return MLXArray.zeros([0, numMelBins])
         }
+        var processedFrames = try addingDither(frames)
 
         // Remove DC offset - vectorized
         if removeDCOffset {
