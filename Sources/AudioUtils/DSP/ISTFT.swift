@@ -15,27 +15,60 @@ import MLXNN
 /// Numerical stability epsilon for normalization
 private let numericalStabilityEpsilon: Float = 1e-8
 
-// MARK: - MLX-Optimized iSTFT Implementation
+// MARK: - Overlap normalization
 
-/// Thread-safe cache for normalization buffers
-private final class NormBufferCache: @unchecked Sendable {
-    private var cache: [String: MLXArray] = [:]
-    private let lock = NSLock()
-
-    func get(_ key: String) -> MLXArray? {
-        lock.lock()
-        defer { lock.unlock() }
-        return cache[key]
-    }
-
-    func set(_ key: String, value: MLXArray) {
-        lock.lock()
-        defer { lock.unlock() }
-        cache[key] = value
-    }
+/// The squared window added up over `numFrames` frames, one every `hopLength` samples.
+private func overlapSum(windowSquared: MLXArray, numFrames: Int, hopLength: Int) -> MLXArray {
+    let frameLength = windowSquared.shape[0]
+    let buffer = MLXArray.zeros([(numFrames - 1) * hopLength + frameLength], dtype: .float32)
+    let positions = MLXArray(0..<numFrames).expandedDimensions(axis: 1) * hopLength +
+                    MLXArray(0..<frameLength).expandedDimensions(axis: 0)
+    return buffer.at[positions.flattened()].add(tiled(windowSquared, repetitions: [numFrames]))
 }
 
-private let normBufferCache = NormBufferCache()
+/// What overlap-added frames are divided by: at each sample, the squared window
+/// summed over the frames that cover it.
+///
+/// The sum is the same from one hop to the next wherever every frame that can cover
+/// a sample is there, which is everywhere but the first and the last stretch of a
+/// frame's length. So it is added up over the first few frames only, and the hop
+/// that repeats is repeated between their start and their end. That costs the same
+/// at any length and is done on every call.
+///
+/// Nothing is kept between calls. A buffer used to be, one for every number of
+/// frames a process had seen, as long as the signal each: it grew with every new
+/// length. It was kept under the frame count, the hop and the frame length without
+/// the window, so a second window of the same size was divided by the first one's
+/// sum.
+///
+/// - Parameters:
+///   - windowSquared: The window squared, one frame long.
+///   - numFrames: Frames in the signal, at least one.
+///   - hopLength: Samples from one frame to the next.
+/// - Returns: `(numFrames - 1) * hopLength` samples and one frame more.
+func overlapNormalization(windowSquared: MLXArray, numFrames: Int, hopLength: Int) -> MLXArray {
+    let frameLength = windowSquared.shape[0]
+    // Frames over one sample, once all of them are there.
+    let overlapping = (frameLength + hopLength - 1) / hopLength
+    // One frame more than that holds a start, a hop of the repeating part and an end.
+    guard numFrames > overlapping + 1 else {
+        return overlapSum(windowSquared: windowSquared, numFrames: numFrames, hopLength: hopLength)
+    }
+    let first = overlapSum(windowSquared: windowSquared, numFrames: overlapping + 1, hopLength: hopLength)
+    let start = (overlapping - 1) * hopLength
+    let hop = first[start..<(start + hopLength)]
+
+    var parts: [MLXArray] = []
+    if start > 0 { parts.append(first[0..<start]) }
+    parts.append(tiled(hop, repetitions: [numFrames - overlapping + 1]))
+    // With a hop longer than a frame there is no end to add: the last hop is cut.
+    if frameLength > hopLength { parts.append(first[((overlapping + 1) * hopLength)...]) }
+
+    let length = (numFrames - 1) * hopLength + frameLength
+    return MLX.concatenated(parts, axis: 0)[0..<length]
+}
+
+// MARK: - MLX-Optimized iSTFT Implementation
 
 /// MLX-optimized iSTFT using scatter-add operations like Python
 public func istft(
@@ -61,30 +94,12 @@ public func istft(
     let frameLength = windowedFrames.shape[2]
     let olaLen = (numFrames - 1) * hopLength + frameLength
     
-    // Pre-compute normalization buffer (with caching)
-    let cacheKey = "\(numFrames)_\(hopLength)_\(frameLength)"
-    let normBuffer: MLXArray
+    // What the overlap-added frames are divided by, from this call's window
+    let normBuffer = MLX.maximum(
+        overlapNormalization(
+            windowSquared: actualWindow * actualWindow, numFrames: numFrames, hopLength: hopLength),
+        MLXArray(numericalStabilityEpsilon))
 
-    if let cached = normBufferCache.get(cacheKey) {
-        normBuffer = cached
-    } else {
-        let windowSquared = actualWindow * actualWindow
-        var buffer = MLXArray.zeros([olaLen], dtype: .float32)
-
-        // Vectorized normalization buffer creation using MLX operations
-        let positions = MLXArray(0..<numFrames).expandedDimensions(axis: 1) * hopLength +
-                       MLXArray(0..<frameLength).expandedDimensions(axis: 0)
-        let positionsFlat = positions.flattened()
-        let windowSqTiled = tiled(windowSquared, repetitions: [numFrames])
-
-        // Use MLX's at[].add() for efficient scatter-add
-        buffer = buffer.at[positionsFlat].add(windowSqTiled)
-
-        buffer = MLX.maximum(buffer, MLXArray(numericalStabilityEpsilon))
-        normBufferCache.set(cacheKey, value: buffer)
-        normBuffer = buffer
-    }
-    
     // Optimized overlap-add using MLX scatter operations
     var output = MLXArray.zeros([batchSize, olaLen], dtype: .float32)
     
