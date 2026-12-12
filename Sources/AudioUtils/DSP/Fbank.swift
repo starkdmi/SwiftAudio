@@ -137,6 +137,16 @@ public struct Fbank {
         _ audioIn: MLXArray,
         args: Args
     ) -> MLXArray {
+        computeFbank(audioIn, args: args, dither: defaultDitherValue)
+    }
+
+    /// The features with a stated amount of dither. Without any they are the same on
+    /// every call, which is what a comparison with reference values needs.
+    static func computeFbank(
+        _ audioIn: MLXArray,
+        args: Args,
+        dither: Float
+    ) -> MLXArray {
         // Handle input dimensions
         let audio: MLXArray
         if audioIn.ndim == 2 {
@@ -153,7 +163,6 @@ public struct Fbank {
         let windowType = args.winType
 
         // Kaldi default parameters
-        let dither: Float = defaultDitherValue
         let preemphasisCoefficient: Float = kaldiPreemphasisCoefficient
         let removeDCOffset = true
         let roundToPowerOfTwo = true
@@ -195,9 +204,12 @@ public struct Fbank {
             processedFrames = processedFrames - rowMeans
         }
         
-        // Apply preemphasis - vectorized
+        // Apply preemphasis - vectorized. Each sample has the one before it taken
+        // off, scaled. The first of a frame has none before it, and Kaldi uses the
+        // sample itself there, so it is scaled down like the rest and not left whole.
         if preemphasisCoefficient != 0.0 {
-            let firstCol = processedFrames[0..., 0..<1]
+            let first = processedFrames[0..., 0..<1]
+            let firstCol = first - preemphasisCoefficient * first
             let otherCols = processedFrames[0..., 1...] - preemphasisCoefficient * processedFrames[0..., 0..<(processedFrames.shape[1] - 1)]
             processedFrames = MLX.concatenated([firstCol, otherCols], axis: 1)
         }
