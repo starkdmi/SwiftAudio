@@ -250,7 +250,7 @@ public func resampleFFmpeg(
     let up = toRate / divisor
     let down = fromRate / divisor
 
-    let outputCount = (samples.count * up + down - 1) / down
+    let outputCount = expectedOutputFrames(inputFrames: samples.count, fromRate: down, toRate: up)
     let phases = PhaseTable.phasesToBuild(up: up, outputCount: outputCount)
     let key = PhaseTableCache.Key(
         kind: .ffmpeg, up: up, down: down, size: filterSize,

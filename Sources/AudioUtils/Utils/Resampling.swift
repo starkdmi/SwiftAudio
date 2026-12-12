@@ -35,10 +35,13 @@ public enum ResamplingError: Error {
 /// the fraction, and neither ever loses a bit. Only the fraction, which is in [0, 1),
 /// becomes `Float`.
 ///
-/// Rates are scaled by 1024 before becoming integers, so rates that are not whole numbers
-/// still resolve to 1/1024 Hz. The products stay far inside `Int64`: at 192 kHz the
-/// numerator is under 2^28, leaving room for more output frames than an `Int32` index
-/// could address anyway.
+/// The rates become integers through `scaledRates`, in units of 1/1024 Hz. For rates
+/// that are whole numbers of hertz that is the ratio itself, and every position
+/// inside the length `expectedOutputFrames` gives is inside the input. A rate between
+/// two steps of that grid is taken to the nearer one, which at 24 kHz is two parts in
+/// a hundred million of it. A position is then out by a few thousandths of a frame
+/// after five seconds and by a few frames after an hour, and the last ones can fall
+/// on or after the end of the input, where the interpolators hold the last sample.
 ///
 /// - Parameters:
 ///   - outputLength: Number of output frames.
@@ -47,12 +50,14 @@ public enum ResamplingError: Error {
 /// - Returns: `indices` as `int32`, `fractions` as `float32`.
 func sourcePositions(
     outputLength: Int,
-    fromRate: Float,
-    toRate: Float
+    fromRate: Double,
+    toRate: Double
 ) -> (indices: MLXArray, fractions: MLXArray) {
-    let scale = 1024.0
-    let numerator = Int64((Double(fromRate) * scale).rounded())
-    let denominator = Int64((Double(toRate) * scale).rounded())
+    guard let rates = scaledRates(fromRate: fromRate, toRate: toRate) else {
+        return (indices: MLXArray([Int32]()), fractions: MLXArray([Float]()))
+    }
+    let numerator = Int64(rates.from)
+    let denominator = Int64(rates.to)
 
     let outputIndices = MLXArray(0..<outputLength).asType(.int64)
     let scaledPositions = outputIndices * numerator
@@ -65,10 +70,21 @@ func sourcePositions(
     )
 }
 
+/// Frames the interpolators on `MLXArray` return: `expectedOutputFrames` of the rates
+/// as they were given, and none at rates `sourcePositions` has no positions for.
+private func interpolatedLength(inputFrames: Int, sourceRate: Double, targetRate: Double) -> Int {
+    guard scaledRates(fromRate: sourceRate, toRate: targetRate) != nil else { return 0 }
+    return expectedOutputFrames(inputFrames: inputFrames, fromRate: sourceRate, toRate: targetRate)
+}
+
 // MARK: - Cubic Resampling
 
 /// Vectorized cubic interpolation resampling using MLX operations
-/// Achieves 84.3 dB SNR with 0.01% THD
+///
+/// Catmull-Rom interpolation with no anti-aliasing stage, the same arithmetic as
+/// ``resampleCubic(_:fromRate:toRate:outputLength:)`` on `[Float]` and the same
+/// output: ``expectedOutputFrames(inputFrames:fromRate:toRate:)`` frames, with the
+/// first and the last sample standing in for the neighbours an edge does not have.
 ///
 /// - Parameters:
 ///   - samples: Input audio samples
@@ -80,32 +96,49 @@ public func resampleCubic(
     fromRate: Float,
     toRate: Float
 ) -> MLXArray {
-    // The output length keeps its single-precision rule deliberately: it is what callers
-    // and their tests are pinned to. Only the positions within it move to exact
-    // arithmetic.
-    let ratio = toRate / fromRate
+    resampleCubic(samples, sourceRate: Double(fromRate), targetRate: Double(toRate))
+}
+
+/// ``resampleCubic(_:fromRate:toRate:)`` at rates in `Double`.
+///
+/// ``AudioLoader`` holds its rates in `Double`, and one that is not a whole number
+/// of hertz does not come through `Float` as it went in. 24,000.4 Hz becomes
+/// 24,000.4004 Hz, at which 240,000 frames at 48 kHz are 120,003 and not the
+/// 120,002 they are.
+func resampleCubic(
+    _ samples: MLXArray,
+    sourceRate: Double,
+    targetRate: Double
+) -> MLXArray {
     let inputLength = samples.shape[0]
-    let outputLength = Int(Float(inputLength) * ratio)
+    // Four points make a cubic. With fewer the `[Float]` function interpolates
+    // linearly, and so does this one.
+    guard inputLength >= 4 else {
+        return resampleLinear(samples, sourceRate: sourceRate, targetRate: targetRate)
+    }
+    let outputLength = interpolatedLength(
+        inputFrames: inputLength, sourceRate: sourceRate, targetRate: targetRate)
+    guard outputLength > 0 else { return samples[0..<0] }
 
     // Pre-compute all interpolation indices
     let (inputIndices, fractions) = sourcePositions(
-        outputLength: outputLength, fromRate: fromRate, toRate: toRate
+        outputLength: outputLength, fromRate: sourceRate, toRate: targetRate
     )
 
-    // Prepare sample arrays with padding for cubic interpolation
-    let paddedSamples = MLX.padded(samples, widths: [IntOrPair((2, 2))])
-    
-    // Get the 4 points needed for cubic interpolation
-    let idx0 = MLX.clip(inputIndices + 1, min: MLXArray(0), max: MLXArray(paddedSamples.shape[0] - 1))
-    let idx1 = MLX.clip(inputIndices + 2, min: MLXArray(0), max: MLXArray(paddedSamples.shape[0] - 1))
-    let idx2 = MLX.clip(inputIndices + 3, min: MLXArray(0), max: MLXArray(paddedSamples.shape[0] - 1))
-    let idx3 = MLX.clip(inputIndices + 4, min: MLXArray(0), max: MLXArray(paddedSamples.shape[0] - 1))
-    
+    // The four points around each position. Past either end the edge sample is
+    // repeated. Zeros there would pull the first and the last output samples
+    // towards zero.
+    let last = inputLength - 1
+    let idx0 = MLX.clip(inputIndices - 1, min: 0, max: last)
+    let idx1 = MLX.clip(inputIndices, min: 0, max: last)
+    let idx2 = MLX.clip(inputIndices + 1, min: 0, max: last)
+    let idx3 = MLX.clip(inputIndices + 2, min: 0, max: last)
+
     // Gather samples
-    let y0 = MLX.takeAlong(paddedSamples, idx0, axis: 0)
-    let y1 = MLX.takeAlong(paddedSamples, idx1, axis: 0)
-    let y2 = MLX.takeAlong(paddedSamples, idx2, axis: 0)
-    let y3 = MLX.takeAlong(paddedSamples, idx3, axis: 0)
+    let y0 = MLX.takeAlong(samples, idx0, axis: 0)
+    let y1 = MLX.takeAlong(samples, idx1, axis: 0)
+    let y2 = MLX.takeAlong(samples, idx2, axis: 0)
+    let y3 = MLX.takeAlong(samples, idx3, axis: 0)
 
     // Catmull-Rom cubic interpolation coefficients
     let c0: Float = -0.5 // y0 and y3 weight in cubic term
@@ -117,14 +150,14 @@ public func resampleCubic(
     let a1 = y0 - c2 * y1 + c3 * y2 - (-c0) * y3
     let a2 = c0 * y0 + (-c0) * y2
     let a3 = y1
-    
+
     // Polynomial evaluation
     let f = fractions
     let f2 = f * f
     let f3 = f2 * f
-    
+
     let result = a0 * f3 + a1 * f2 + a2 * f + a3
-    
+
     return result
 }
 
@@ -156,7 +189,8 @@ public func resampleAVAudioConverter(
         toRate: toRate,
         algorithm: AVSampleRateConverterAlgorithm_Mastering,
         quality: .max,
-        expectedLength: Int(Float(input.count) * toRate / fromRate)
+        expectedLength: expectedOutputFrames(
+            inputFrames: input.count, fromRate: Double(fromRate), toRate: Double(toRate))
     )
     return MLXArray(output)
 }
@@ -164,29 +198,46 @@ public func resampleAVAudioConverter(
 // MARK: - Linear Resampling
 
 /// Simple linear interpolation resampling (fastest but lowest quality)
+///
+/// The same arithmetic as ``resampleLinear(_:fromRate:toRate:outputLength:)`` on
+/// `[Float]` and the same output: ``expectedOutputFrames(inputFrames:fromRate:toRate:)``
+/// frames, the last sample held for the positions after it.
 public func resampleLinear(
     _ samples: MLXArray,
     fromRate: Float,
     toRate: Float
 ) -> MLXArray {
-    // Length rule unchanged, positions exact - see `resampleCubic`.
-    let ratio = toRate / fromRate
+    resampleLinear(samples, sourceRate: Double(fromRate), targetRate: Double(toRate))
+}
+
+/// ``resampleLinear(_:fromRate:toRate:)`` at rates in `Double`, for the reason
+/// `resampleCubic(_:sourceRate:targetRate:)` gives.
+func resampleLinear(
+    _ samples: MLXArray,
+    sourceRate: Double,
+    targetRate: Double
+) -> MLXArray {
     let inputLength = samples.shape[0]
-    let outputLength = Int(Float(inputLength) * ratio)
+    let outputLength = interpolatedLength(
+        inputFrames: inputLength, sourceRate: sourceRate, targetRate: targetRate)
+    guard outputLength > 0 else { return samples[0..<0] }
 
     // Pre-compute indices and fractions
     let (inputIndices, fractions) = sourcePositions(
-        outputLength: outputLength, fromRate: fromRate, toRate: toRate
+        outputLength: outputLength, fromRate: sourceRate, toRate: targetRate
     )
 
-    // Clip indices to valid range
-    let idx0 = MLX.clip(inputIndices, min: 0, max: inputLength - 2)
-    let idx1 = MLX.clip(inputIndices + 1, min: 0, max: inputLength - 1)
-    
+    // A position on or after the last sample has no neighbour to its right, and both
+    // indices land on that sample. Stepping the left one back instead, with the
+    // fraction kept, made the end of an upsampled signal jump backwards.
+    let last = inputLength - 1
+    let idx0 = MLX.clip(inputIndices, min: 0, max: last)
+    let idx1 = MLX.clip(inputIndices + 1, min: 0, max: last)
+
     // Gather samples and interpolate
     let y0 = MLX.takeAlong(samples, idx0, axis: 0)
     let y1 = MLX.takeAlong(samples, idx1, axis: 0)
-    
+
     return y0 * (1 - fractions) + y1 * fractions
 }
 

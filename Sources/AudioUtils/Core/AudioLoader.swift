@@ -364,13 +364,13 @@ public class AudioLoader {
         case .cubic:
             guard fromRate != toRate else { return samples }
             let mlxSamples = MLXArray(samples)
-            let resampled = resampleCubic(mlxSamples, fromRate: Float(fromRate), toRate: Float(toRate))
+            let resampled = resampleCubic(mlxSamples, sourceRate: fromRate, targetRate: toRate)
             return resampled.asArray(Float.self)
             
         case .linear:
             guard fromRate != toRate else { return samples }
             let mlxSamples = MLXArray(samples)
-            let resampled = resampleLinear(mlxSamples, fromRate: Float(fromRate), toRate: Float(toRate))
+            let resampled = resampleLinear(mlxSamples, sourceRate: fromRate, targetRate: toRate)
             return resampled.asArray(Float.self)
             
         case .auto:
@@ -405,15 +405,16 @@ public class AudioLoader {
         algorithm: String,
         quality: AVAudioQuality
     ) throws -> [Float] {
-        // Round up, as this always has: one frame for every output instant inside the
-        // file. The converter yields the nearest whole number of frames, so when that
-        // is one fewer, the last frame is silence.
-        let outputFrameCount = Int(ceil(Double(samples.count) * toRate / fromRate))
+        // One frame for every output instant inside the file, as every resampler
+        // here counts. When the converter comes to an end one frame short of that,
+        // the last frame is silence.
+        let outputFrameCount = expectedOutputFrames(
+            inputFrames: samples.count, fromRate: fromRate, toRate: toRate)
         do {
             return try resampleAVAudioConverter(
                 samples,
-                fromRate: Float(fromRate),
-                toRate: Float(toRate),
+                sourceRate: fromRate,
+                targetRate: toRate,
                 algorithm: algorithm,
                 quality: quality,
                 expectedLength: outputFrameCount

@@ -8,13 +8,68 @@
 import Foundation
 import AVFoundation
 
-/// Frames a resample is expected to produce.
+/// Frames a resample produces: one for every output instant that falls inside the
+/// input, which is `inputFrames * toRate / fromRate` rounded up.
 ///
-/// Rounded, and computed in `Double`: `Int(Float(n) * ratio)` truncates, and at
-/// 48 kHz for a few minutes of audio the `Float` ratio is not precise enough to land
-/// on the right frame.
+/// Every resampler in this package sizes its output with this function, on `[Float]`
+/// and on `MLXArray`, and so does ``AudioLoader``. It is the count
+/// `scipy.signal.resample_poly`, `librosa.resample` and torchaudio's resampler
+/// return. ``resampleTorchaudio(_:fromRate:toRate:lowpassFilterWidth:rolloff:method:)``
+/// alone repeats its reference's own arithmetic, which is in single precision.
+///
+/// The arithmetic is in integers and exact at any length. Whole multiples of
+/// `fromRate` are counted first, so the product of what is left with `toRate` stays
+/// small.
 public func expectedOutputFrames(inputFrames: Int, fromRate: Int, toRate: Int) -> Int {
-    Int((Double(inputFrames) * Double(toRate) / Double(fromRate)).rounded())
+    guard inputFrames > 0, fromRate > 0, toRate > 0 else { return 0 }
+    let seconds = inputFrames / fromRate
+    let rest = inputFrames % fromRate
+    return seconds * toRate + (rest * toRate + fromRate - 1) / fromRate
+}
+
+/// ``expectedOutputFrames(inputFrames:fromRate:toRate:)`` for rates that need not be
+/// whole numbers of hertz.
+///
+/// Whole rates are counted by that function, in integers. Any other rate is counted
+/// as it was given, in `Double`. Taking it to a grid first, or through `Float`, moves
+/// the count by a frame wherever the count stands on a whole number: 240,000 frames
+/// at 48 kHz are 120,001 at 24,000.2 Hz, and 120,002 at the 24,000.2002 Hz that is
+/// the nearest 1/1024 Hz.
+///
+/// A count that comes out a few units in the last place away from a whole number is
+/// that number. A rate such as 24,000.2 Hz is not exact in binary, and what that adds
+/// to the count is not an instant inside the input.
+///
+/// A rate that is not positive and finite gives no frames.
+func expectedOutputFrames(inputFrames: Int, fromRate: Double, toRate: Double) -> Int {
+    guard inputFrames > 0, fromRate > 0, toRate > 0, fromRate.isFinite, toRate.isFinite else { return 0 }
+    let largestWhole = Double(Int32.max)
+    if fromRate <= largestWhole, toRate <= largestWhole,
+       let from = Int(exactly: fromRate), let to = Int(exactly: toRate) {
+        return expectedOutputFrames(inputFrames: inputFrames, fromRate: from, toRate: to)
+    }
+    let exact = Double(inputFrames) * toRate / fromRate
+    guard exact < 0x1p62 else { return 0 }
+    let whole = exact.rounded()
+    if abs(exact - whole) <= whole * 8 * Double.ulpOfOne {
+        return max(1, Int(whole))
+    }
+    return Int(exact.rounded(.up))
+}
+
+/// Rates as whole numbers of 1/1024 Hz, for exact arithmetic on source positions at
+/// rates that are not whole numbers of hertz.
+///
+/// At 192 kHz a scaled rate is under 2^28, so its product with a frame index stays
+/// far inside `Int64`. A rate that is not positive, or too high for the scale, has
+/// none.
+func scaledRates(fromRate: Double, toRate: Double) -> (from: Int, to: Int)? {
+    let scale = 1024.0
+    let from = (fromRate * scale).rounded()
+    let to = (toRate * scale).rounded()
+    let largest = Double(Int32.max)
+    guard from >= 1, to >= 1, from <= largest, to <= largest else { return nil }
+    return (Int(from), Int(to))
 }
 
 // MARK: - Linear
@@ -141,9 +196,30 @@ public func resampleAVAudioConverter(
     quality: AVAudioQuality,
     expectedLength: Int
 ) throws -> [Float] {
+    try resampleAVAudioConverter(
+        samples,
+        sourceRate: Double(fromRate),
+        targetRate: Double(toRate),
+        algorithm: algorithm,
+        quality: quality,
+        expectedLength: expectedLength
+    )
+}
+
+/// ``resampleAVAudioConverter(_:fromRate:toRate:algorithm:quality:expectedLength:)``
+/// at rates in `Double`, which is what the converter's formats and ``AudioLoader``
+/// hold them in.
+func resampleAVAudioConverter(
+    _ samples: [Float],
+    sourceRate: Double,
+    targetRate: Double,
+    algorithm: String,
+    quality: AVAudioQuality,
+    expectedLength: Int
+) throws -> [Float] {
     guard let inputFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
-        sampleRate: Double(fromRate),
+        sampleRate: sourceRate,
         channels: 1,
         interleaved: false
     ) else {
@@ -152,7 +228,7 @@ public func resampleAVAudioConverter(
 
     guard let outputFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
-        sampleRate: Double(toRate),
+        sampleRate: targetRate,
         channels: 1,
         interleaved: false
     ) else {

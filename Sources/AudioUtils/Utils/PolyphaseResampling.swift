@@ -217,7 +217,7 @@ public func resamplePolyphase(
     guard up > 0, down > 0 else { return samples }
 
     let nIn = samples.count
-    let nOut = (nIn * up + down - 1) / down
+    let nOut = expectedOutputFrames(inputFrames: nIn, fromRate: down, toRate: up)
 
     let maxRate = max(up, down)
     let halfLen = design.zeroCrossings * maxRate
