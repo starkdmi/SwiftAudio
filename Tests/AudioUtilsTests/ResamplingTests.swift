@@ -2,11 +2,12 @@
 //  ResamplingTests.swift
 //  AudioUtilsTests
 //
-//  Index arithmetic of the MLX resamplers, at lengths where single precision stops
-//  being enough.
+//  The resamplers that take an MLXArray: their index arithmetic at lengths where single
+//  precision stops being enough, and the path through Apple's converter.
 //
 
 import XCTest
+import AVFoundation
 import MLX
 @testable import AudioUtils
 
@@ -96,5 +97,83 @@ final class ResamplingTests: XCTestCase {
 
         let difference = MLX.max(MLX.abs(output - MLXArray(input))).item(Float.self)
         XCTAssertEqual(difference, 0, "cubic resampling at equal rates is not the identity")
+    }
+
+    // MARK: - Apple's converter
+
+    private func tone(_ frequency: Double, count: Int) -> [Float] {
+        (0..<count).map { Float(0.5 * sin(2 * Double.pi * frequency * Double($0) / 48000)) }
+    }
+
+    private func rootMeanSquare(_ samples: ArraySlice<Float>) -> Double {
+        (samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count)).squareRoot()
+    }
+
+    /// The largest magnitude. A sample that is not a number makes the result one,
+    /// which no comparison passes; `max` alone would step over it.
+    private func peak(_ samples: ArraySlice<Float>) -> Float {
+        samples.reduce(0) { $1.isNaN ? .nan : max($0, abs($1)) }
+    }
+
+    /// `.high` is the Mastering algorithm at the highest quality, sample for sample
+    /// what the `[Float]` function returns for those settings.
+    func testHighQualityIsTheMasteringConverter() throws {
+        let input = tone(440, count: 48000)
+        let output = try resample(MLXArray(input), fromRate: 48000, toRate: 16000, quality: .high)
+        let expected = try resampleAVAudioConverter(
+            input, fromRate: 48000, toRate: 16000,
+            algorithm: AVSampleRateConverterAlgorithm_Mastering, quality: .max,
+            expectedLength: 16000)
+        XCTAssertEqual(output.asArray(Float.self), expected)
+    }
+
+    /// The end of the output is the end of the input.
+    ///
+    /// The converter's filter looks ahead, so at the end of its input it asks for more.
+    /// It used to be handed the same samples again every time it asked, and what the
+    /// input opened with came back in the last samples of the output: 0.9 held for 5 ms
+    /// and then silence ended with a tail that reached 0.039.
+    func testConverterDoesNotReadItsInputAgainAtItsEnd() throws {
+        var input = [Float](repeating: 0, count: 48000)
+        for index in 0..<240 { input[index] = 0.9 }
+
+        let output = try resampleAVAudioConverter(MLXArray(input), fromRate: 48000, toRate: 16000)
+            .asArray(Float.self)
+
+        XCTAssertEqual(output.count, 16000)
+        let tail = peak(output.suffix(64))
+        XCTAssertLessThan(tail, 1e-6, "the tail carries the start of the input")
+        // The 5 ms that were there are still where they were.
+        XCTAssertEqual(rootMeanSquare(output[20..<60]), 0.9, accuracy: 0.05)
+    }
+
+    /// Going down, nothing above the new Nyquist frequency comes back, and what is
+    /// below it keeps its level.
+    ///
+    /// With the converter left on its own settings a 10 kHz tone taken from 48 kHz to
+    /// 16 kHz came back 31 dB down, as a tone at 6 kHz, and a 7 kHz tone lost 5 dB.
+    func testConverterKeepsThePassbandAndRejectsTheRest() throws {
+        let level = 0.5 / 2.0.squareRoot()
+
+        let above = try resampleAVAudioConverter(
+            MLXArray(tone(10_000, count: 48000)), fromRate: 48000, toRate: 16000
+        ).asArray(Float.self)
+        XCTAssertLessThan(rootMeanSquare(above[4000..<12000]), level * 1e-5)
+
+        let below = try resampleAVAudioConverter(
+            MLXArray(tone(7000, count: 48000)), fromRate: 48000, toRate: 16000
+        ).asArray(Float.self)
+        XCTAssertEqual(rootMeanSquare(below[4000..<12000]), level, accuracy: level * 1e-3)
+    }
+
+    /// An array that is not single precision is converted, not reinterpreted.
+    func testConverterTakesOtherElementTypes() throws {
+        let input = tone(440, count: 4800)
+        let single = try resampleAVAudioConverter(MLXArray(input), fromRate: 48000, toRate: 16000)
+        let half = try resampleAVAudioConverter(
+            MLXArray(input).asType(.float16), fromRate: 48000, toRate: 16000)
+        XCTAssertEqual(half.shape, single.shape)
+        let differences: [Float] = (half - single).asArray(Float.self)
+        XCTAssertLessThan(peak(differences[...]), 1e-3)
     }
 }

@@ -130,9 +130,14 @@ public func resampleCubic(
 
 // MARK: - AVAudioConverter Resampling
 
-/// High-quality resampling using AVAudioConverter
-/// Provides professional-grade quality with hardware acceleration
-/// Achieves 75.0 dB SNR with 0.02% THD
+/// Sample rate conversion with Apple's converter, on its Mastering algorithm at the
+/// highest quality.
+///
+/// The samples are read out of the array in one copy and go through
+/// ``resampleAVAudioConverter(_:fromRate:toRate:algorithm:quality:expectedLength:)``.
+/// That gives the converter its input once, tells it where the input ends and takes
+/// everything the converter was holding back, so the end of the output is the end of
+/// the input.
 ///
 /// - Parameters:
 ///   - samples: Input audio samples
@@ -144,72 +149,15 @@ public func resampleAVAudioConverter(
     fromRate: Float,
     toRate: Float
 ) throws -> MLXArray {
-    // Convert MLXArray to Float array
-    let inputArray = (0..<samples.shape[0]).map { i in
-        samples[i].item(Float.self)
-    }
-    
-    // Create audio formats
-    guard let inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                          sampleRate: Double(fromRate),
-                                          channels: 1,
-                                          interleaved: false) else {
-        throw ResamplingError.invalidFormat
-    }
-
-    guard let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                           sampleRate: Double(toRate),
-                                           channels: 1,
-                                           interleaved: false) else {
-        throw ResamplingError.invalidFormat
-    }
-    
-    // Create converter
-    guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-        throw ResamplingError.conversionFailed
-    }
-
-    // Create input buffer
-    guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat,
-                                             frameCapacity: AVAudioFrameCount(inputArray.count)) else {
-        throw ResamplingError.invalidFormat
-    }
-    inputBuffer.frameLength = AVAudioFrameCount(inputArray.count)
-    
-    // Copy input data
-    if let channelData = inputBuffer.floatChannelData?[0] {
-        for i in 0..<inputArray.count {
-            channelData[i] = inputArray[i]
-        }
-    }
-    
-    // Calculate output size and create buffer
-    let outputFrames = AVAudioFrameCount(Float(inputArray.count) * toRate / fromRate)
-    guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat,
-                                              frameCapacity: outputFrames) else {
-        throw ResamplingError.invalidFormat
-    }
-    
-    // Perform conversion
-    var error: NSError?
-    let status = converter.convert(to: outputBuffer, error: &error) { inNumPackets, outStatus in
-        outStatus.pointee = .haveData
-        return inputBuffer
-    }
-    
-    guard status != .error, error == nil else {
-        throw ResamplingError.conversionFailed
-    }
-    
-    // Extract output data
-    var output = [Float](repeating: 0, count: Int(outputBuffer.frameLength))
-    if let channelData = outputBuffer.floatChannelData?[0] {
-        for i in 0..<Int(outputBuffer.frameLength) {
-            output[i] = channelData[i]
-        }
-    }
-    
-    // Convert back to MLXArray
+    let input = samples.asArray(Float.self)
+    let output = try resampleAVAudioConverter(
+        input,
+        fromRate: fromRate,
+        toRate: toRate,
+        algorithm: AVSampleRateConverterAlgorithm_Mastering,
+        quality: .max,
+        expectedLength: Int(Float(input.count) * toRate / fromRate)
+    )
     return MLXArray(output)
 }
 
@@ -303,5 +251,5 @@ public func resample(
 public enum ResamplingQuality {
     case fast       // Linear interpolation (lowest quality, fastest)
     case balanced   // Cubic interpolation (excellent quality, 84.3 dB SNR)
-    case high       // AVAudioConverter (professional quality, anti-aliasing)
+    case high       // AVAudioConverter, Mastering algorithm at the highest quality
 }
