@@ -117,6 +117,26 @@ final class FbankTests: XCTestCase {
         XCTAssertLessThan(largestDifference(silent, expected), 1e-5)
     }
 
+    // With a packed real FFT, a loud first frame can contaminate its
+    // silent neighbor even when that second frame contains only dither.
+    func testIndependentFFTIsolatesAdjacentFrames() throws {
+        let args = Fbank.Args(
+            samplingRate: 48_000, winLen: 1920, winInc: 384, numMels: 60,
+            winType: "hamming", independentFFT: true)
+        let length = args.winLen + args.winInc
+        let input = MLXArray(noise(args.winInc) + [Float](repeating: 0, count: args.winLen))
+        let silent = MLXArray.zeros([length])
+        let draws = MLXArray(noise(2 * args.winLen, seed: 17)).reshaped(2, args.winLen) / 32768
+        for scale: Float in [0, 1] {
+            let dither = draws * scale
+            let actual = try Fbank.computeFbank(input, args: args, ditherSamples: dither)
+            let expected = try Fbank.computeFbank(silent, args: args, ditherSamples: dither)
+            XCTAssertEqual(actual.shape, [2, args.numMels])
+            XCTAssertGreaterThan(MLX.abs(actual[0] - expected[0]).max().item(Float.self), 1)
+            XCTAssertEqual(actual[1].asArray(Float.self), expected[1].asArray(Float.self))
+        }
+    }
+
     func testDitherReplayWithoutCompleteFrames() throws {
         let args = Fbank.Args(winLen: 400, winInc: 160, numMels: 8, winType: "hamming")
         let draws = MLXArray.zeros([0, args.winLen])
