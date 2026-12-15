@@ -56,13 +56,23 @@ public struct Fbank {
         public let winInc: Int
         public let numMels: Int
         public let winType: String
+
+        /// Transform each frame independently using a complex FFT. MLX's
+        /// Metal real FFT can pack two frames together, carrying roundoff
+        /// from a loud frame into a quiet neighbor. This option uses more
+        /// temporary memory and keeps only the nonnegative frequencies.
+        public let independentFFT: Bool
         
-        public init(samplingRate: Int = 16000, winLen: Int = 400, winInc: Int = 160, numMels: Int = 80, winType: String = "hann") {
+        public init(
+            samplingRate: Int = 16000, winLen: Int = 400, winInc: Int = 160,
+            numMels: Int = 80, winType: String = "hann", independentFFT: Bool = false
+        ) {
             self.samplingRate = samplingRate
             self.winLen = winLen
             self.winInc = winInc
             self.numMels = numMels
             self.winType = winType
+            self.independentFFT = independentFFT
         }
     }
     
@@ -145,9 +155,8 @@ public struct Fbank {
         computeFbank(audioIn, args: args, dither: defaultDitherValue)
     }
 
-    /// Set the dither scale explicitly. With dither off, avoid zero-padded
-    /// windows in parity tests. MLX's batched GPU FFT can leak energy from
-    /// a preceding frame into the first entirely silent frame.
+    /// Set the dither scale explicitly. Use ``Args/independentFFT`` for
+    /// padded signals with large level changes, even with dither enabled.
     public static func computeFbank(
         _ audioIn: MLXArray,
         args: Args,
@@ -247,8 +256,15 @@ public struct Fbank {
             processedFrames = MLX.padded(processedFrames, widths: [IntOrPair(0), IntOrPair([0, padding])])
         }
         
-        // Compute FFT - vectorized for all frames at once
-        let fftResult = rfft(processedFrames, n: paddedWindowSize, axis: 1)
+        let fftResult: MLXArray
+        if args.independentFFT {
+            // The frames are already zero-padded. Include DC and Nyquist
+            // so the spectrum has exactly the same bins as rfft.
+            let full = fft(processedFrames.asType(.complex64), axis: 1)
+            fftResult = full[0..., 0...(paddedWindowSize / 2)]
+        } else {
+            fftResult = rfft(processedFrames, n: paddedWindowSize, axis: 1)
+        }
         var spectrum = MLX.abs(fftResult)
         
         // Power spectrum
